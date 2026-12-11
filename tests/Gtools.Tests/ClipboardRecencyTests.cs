@@ -76,6 +76,32 @@ public sealed class ClipboardRecencyTests
     }
 
     [Fact]
+    public void FavoritesSearchCoversRecordsOutsideHistoryLimitAndKeepsRecentUseOrder()
+    {
+        using var fixture=new ClipboardFixture();
+        var db=fixture.Database;
+        var old=Add(db,"old reusable",favorite:true);
+        var newer=Add(db,"newer reusable",favorite:true);
+        var recent=Add(db,"unstarred reusable");
+        for(var i=0;i<100;i++)Assert.True(db.AddClipboard(Entry($"filler {i}"),500));
+
+        Assert.DoesNotContain(db.SearchClipboardSummaries(),row=>row.IsFavorite);
+        Assert.Equal(new[]{newer.Id,old.Id},db.SearchFavoriteClipboardSummaries("reusable").Select(row=>row.Id));
+        Assert.Empty(db.SearchFavoriteClipboardSummaries("unstarred"));
+        Assert.Equal(recent.Id,Assert.Single(db.SearchClipboardSummaries("unstarred")).Id);
+        Assert.True(db.RecordClipboardUse(old.Id));
+
+        var reopened=new LocalDatabase(fixture.File);
+        reopened.Initialize();
+        Assert.Equal(new[]{old.Id,newer.Id},reopened.SearchFavoriteClipboardSummaries().Select(row=>row.Id));
+        reopened.SetClipboardFavorite(old.Id,false);
+        Assert.Equal(newer.Id,Assert.Single(reopened.SearchFavoriteClipboardSummaries()).Id);
+        Assert.NotNull(reopened.GetClipboard(old.Id));
+        reopened.ClearClipboard();
+        Assert.Equal(newer.Id,Assert.Single(reopened.SearchClipboardSummaries()).Id);
+    }
+
+    [Fact]
     public void LegacyDatabaseIsUpgradedInPlaceAndFtsUpdatesOnlyForTextChanges()
     {
         using var fixture=new ClipboardFixture();var db=fixture.Database;

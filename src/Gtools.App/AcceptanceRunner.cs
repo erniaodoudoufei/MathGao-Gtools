@@ -21,6 +21,7 @@ internal sealed class AcceptanceRunner(LocalDatabase database,DesktopModuleRegis
         await Check("database.persistence","生词与剪贴板持久化",()=>Task.FromResult(TestDatabase()),checks);
         await Check("clipboard.recency","剪贴板最近使用排序与去重",()=>Task.FromResult(TestClipboardRecency()),checks);
         await Check("todo.style.persistence","待办样式持久化与撤销",()=>Task.FromResult(TestTodoStyle()),checks);
+        await Check("todo.backup.snapshot","待办隔离备份、校验与重启去重",TestTodoBackup,checks);
         await Check("todo.calendar.formatting","离线农历、闰月与英文星期",()=>Task.FromResult(
             TodoCalendarFormatter.Format(new DateTime(2026,10,15))==new TodoCalendarText("九月初六·Thu.","农历九月初六，星期四")&&
             TodoCalendarFormatter.Format(new DateTime(2025,7,25)).Text=="闰六月初一·Fri."),checks);
@@ -75,6 +76,25 @@ internal sealed class AcceptanceRunner(LocalDatabase database,DesktopModuleRegis
             return reopened.ListTodo().Single(x=>x.Id==id)==before&&before.IsBold&&before.IsItalic&&before.TextColor==TodoTextColor.Purple;
         }
         finally{database.DeleteTodo(id);}
+    }
+
+    private async Task<bool> TestTodoBackup()
+    {
+        var root = Path.Combine(AppPaths.Root, "TodoBackups");
+        var settings = new SettingsStore(Path.Combine(AppPaths.Root, "backup-probe-settings.json"));
+        var id = database.AddTodo("合成备份验收", TodoTextColor.Purple);
+        try
+        {
+            var row = database.ListTodo().Single(item => item.Id == id);
+            var service = new TodoBackupService(database, settings, root);
+            await service.CheckAsync();
+            var first = (await service.ListAsync()).Entries.Single();
+            var restarted = new TodoBackupService(database, settings, root);
+            await restarted.CheckAsync();
+            var current = (await restarted.ListAsync()).Entries.Single();
+            return first.Path == current.Path && current.Content.Board.Items.Contains(row);
+        }
+        finally { database.DeleteTodo(id); }
     }
 
     private static byte[] CreateOcrProbe()

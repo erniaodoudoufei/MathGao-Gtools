@@ -93,6 +93,10 @@ public sealed class LocalDatabase
             command.CommandText = $"ALTER TABLE todo_items ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0";
             command.ExecuteNonQuery();
         }
+        command.CommandText = "UPDATE todo_items SET text_color=$blue WHERE text_color=$legacy";
+        command.Parameters.AddWithValue("$blue", (int)TodoTextColor.Blue);
+        command.Parameters.AddWithValue("$legacy", (int)TodoTextColor.Default);
+        command.ExecuteNonQuery();
         transaction.Commit();
     }
 
@@ -276,17 +280,29 @@ public sealed class LocalDatabase
         return list;
     }
 
-    public IReadOnlyList<ClipboardEntrySummary> SearchClipboardSummaries(string query = "", int count = 100)
+    public IReadOnlyList<ClipboardEntrySummary> SearchClipboardSummaries(string query = "", int count = 100) =>
+        SearchClipboardSummaries(query, Math.Clamp(count, 1, 500), favoritesOnly: false);
+
+    internal IReadOnlyList<ClipboardEntrySummary> SearchFavoriteClipboardSummaries(string query = "") =>
+        SearchClipboardSummaries(query, count: null, favoritesOnly: true);
+
+    private IReadOnlyList<ClipboardEntrySummary> SearchClipboardSummaries(string query, int? count, bool favoritesOnly)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        if (string.IsNullOrWhiteSpace(query))
-            cmd.CommandText = "SELECT id,kind,preview,is_favorite,created_at,image_png IS NOT NULL FROM clipboard_items ORDER BY activity_order DESC,id DESC LIMIT $n";
-        else
+        cmd.CommandText = "SELECT c.id,c.kind,c.preview,c.is_favorite,c.created_at,c.image_png IS NOT NULL FROM clipboard_items c";
+        if (!string.IsNullOrWhiteSpace(query))
         {
-            cmd.CommandText = "SELECT c.id,c.kind,c.preview,c.is_favorite,c.created_at,c.image_png IS NOT NULL FROM clipboard_fts f JOIN clipboard_items c ON c.id=f.rowid WHERE clipboard_fts MATCH $q ORDER BY c.activity_order DESC,c.id DESC LIMIT $n";
+            cmd.CommandText += " JOIN clipboard_fts f ON c.id=f.rowid WHERE clipboard_fts MATCH $q";
+            if (favoritesOnly) cmd.CommandText += " AND c.is_favorite=1";
             cmd.Parameters.AddWithValue("$q", string.Join(' ', query.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(EscapeFts)));
         }
-        cmd.Parameters.AddWithValue("$n", Math.Clamp(count,1,500));
+        else if (favoritesOnly) cmd.CommandText += " WHERE c.is_favorite=1";
+        cmd.CommandText += " ORDER BY c.activity_order DESC,c.id DESC";
+        if (count is int limit)
+        {
+            cmd.CommandText += " LIMIT $n";
+            cmd.Parameters.AddWithValue("$n", limit);
+        }
         using var r = cmd.ExecuteReader(); var list = new List<ClipboardEntrySummary>();
         while (r.Read()) list.Add(new(r.GetInt64(0),r.GetString(1),r.GetString(2),r.GetInt64(3)!=0,
             DateTimeOffset.Parse(r.GetString(4)),r.GetInt64(5)!=0));
@@ -311,15 +327,17 @@ public sealed class LocalDatabase
     public long AddTodo(string text)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at) " +
-                          "VALUES($t,0,(SELECT COALESCE(MAX(sort_order),0)+1 FROM todo_items),$d); SELECT last_insert_rowid();";
+        cmd.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,text_color) " +
+                          "VALUES($t,0,(SELECT COALESCE(MAX(sort_order),0)+1 FROM todo_items),$d,$color); SELECT last_insert_rowid();";
         cmd.Parameters.AddWithValue("$t", text.Trim()); cmd.Parameters.AddWithValue("$d", DateTimeOffset.Now.ToString("O"));
+        cmd.Parameters.AddWithValue("$color", (int)TodoTextColor.Red);
         return (long)(cmd.ExecuteScalar() ?? 0L);
     }
 
     public long AddTodo(string text, TodoTextColor color)
     {
         if (!Enum.IsDefined(color)) throw new ArgumentOutOfRangeException(nameof(color));
+        color = TodoBoardOrder.NormalizeStoredColor(color);
         using var c = Open(); using var tx = c.BeginTransaction(); using var cmd = c.CreateCommand(); cmd.Transaction = tx;
         var order = TodoGroupHead(cmd, color);
         cmd.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,text_color) VALUES($t,0,$o,$d,$c); SELECT last_insert_rowid();";
@@ -352,7 +370,7 @@ public sealed class LocalDatabase
             list.Add(new(r.GetInt64(0), r.GetString(1), r.GetInt64(2) != 0, (int)r.GetInt64(3),
                 DateTimeOffset.Parse(r.GetString(4)), r.IsDBNull(5) ? null : DateTimeOffset.Parse(r.GetString(5)),
                 r.GetInt64(6) != 0, r.GetInt64(7) != 0,
-                r.GetInt64(8) is >= 0 and <= 5 ? (TodoTextColor)r.GetInt64(8) : TodoTextColor.Default));
+                r.GetInt64(8) is >= 1 and <= 5 ? (TodoTextColor)r.GetInt64(8) : TodoTextColor.Blue));
         return list;
     }
 
@@ -367,12 +385,13 @@ public sealed class LocalDatabase
     {
         if (!Enum.IsDefined(color)) throw new ArgumentOutOfRangeException(nameof(color));
         Execute("UPDATE todo_items SET is_bold=$b,is_italic=$i,text_color=$c WHERE id=$id",
-            ("$b", bold ? 1 : 0), ("$i", italic ? 1 : 0), ("$c", (int)color), ("$id", id));
+            ("$b", bold ? 1 : 0), ("$i", italic ? 1 : 0), ("$c", (int)TodoBoardOrder.NormalizeStoredColor(color)), ("$id", id));
     }
 
     public void ChangeTodoColor(long id, TodoTextColor color)
     {
         if (!Enum.IsDefined(color)) throw new ArgumentOutOfRangeException(nameof(color));
+        color = TodoBoardOrder.NormalizeStoredColor(color);
         using var c = Open(); using var tx = c.BeginTransaction(); using var cmd = c.CreateCommand(); cmd.Transaction = tx;
         var order = TodoGroupHead(cmd, color);
         cmd.CommandText = "UPDATE todo_items SET text_color=$c,sort_order=CASE WHEN is_done=0 THEN $o ELSE sort_order END WHERE id=$id AND text_color<>$c";
@@ -392,25 +411,69 @@ public sealed class LocalDatabase
     {
         if (items.Count == 0) return;
         using var c = Open(); using var tx = c.BeginTransaction();
+        foreach (var item in items) InsertRestoredTodo(c, tx, item);
+        tx.Commit();
+    }
+
+    internal int RestoreMissingTodos(IReadOnlyList<TodoItem> items)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var query = connection.CreateCommand();
+        query.Transaction = transaction;
+        query.CommandText = "SELECT id,created_at,text_value FROM todo_items";
+        var identities = new HashSet<(long, DateTimeOffset)>();
+        var content = new HashSet<(DateTimeOffset, string)>();
+        using (var reader = query.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var created = DateTimeOffset.Parse(reader.GetString(1));
+                identities.Add((reader.GetInt64(0), created));
+                content.Add((created, reader.GetString(2)));
+            }
+        }
+        var restored = 0;
         foreach (var item in items)
         {
-            using var cmd = c.CreateCommand(); cmd.Transaction = tx;
-            cmd.CommandText = "INSERT OR IGNORE INTO todo_items(id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($id,$t,$v,$o,$c,$d,$b,$i,$color)";
-            cmd.Parameters.AddWithValue("$id", item.Id);
-            cmd.Parameters.AddWithValue("$t", item.Text);
-            cmd.Parameters.AddWithValue("$v", item.IsDone ? 1 : 0);
-            cmd.Parameters.AddWithValue("$o", item.SortOrder);
-            cmd.Parameters.AddWithValue("$c", item.CreatedAt.ToString("O"));
-            cmd.Parameters.AddWithValue("$d", item.CompletedAt is { } done ? done.ToString("O") : DBNull.Value);
-            cmd.Parameters.AddWithValue("$b", item.IsBold ? 1 : 0);
-            cmd.Parameters.AddWithValue("$i", item.IsItalic ? 1 : 0);
-            cmd.Parameters.AddWithValue("$color", (int)item.TextColor);
-            if (cmd.ExecuteNonQuery() > 0) continue;
-            cmd.Parameters.RemoveAt("$id");
-            cmd.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($t,$v,$o,$c,$d,$b,$i,$color)";
-            cmd.ExecuteNonQuery();
+            if (identities.Contains((item.Id, item.CreatedAt)) || content.Contains((item.CreatedAt, item.Text))) continue;
+            InsertRestoredTodo(connection, transaction, item);
+            restored++;
         }
-        tx.Commit();
+        transaction.Commit();
+        return restored;
+    }
+
+    internal void ReplaceTodos(IReadOnlyList<TodoItem> items)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM todo_items";
+        delete.ExecuteNonQuery();
+        foreach (var item in items) InsertRestoredTodo(connection, transaction, item);
+        transaction.Commit();
+    }
+
+    private static void InsertRestoredTodo(SqliteConnection connection, SqliteTransaction transaction, TodoItem item)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT OR IGNORE INTO todo_items(id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($id,$t,$v,$o,$c,$d,$b,$i,$color)";
+        command.Parameters.AddWithValue("$id", item.Id);
+        command.Parameters.AddWithValue("$t", item.Text);
+        command.Parameters.AddWithValue("$v", item.IsDone ? 1 : 0);
+        command.Parameters.AddWithValue("$o", item.SortOrder);
+        command.Parameters.AddWithValue("$c", item.CreatedAt.ToString("O"));
+        command.Parameters.AddWithValue("$d", item.CompletedAt is { } done ? done.ToString("O") : DBNull.Value);
+        command.Parameters.AddWithValue("$b", item.IsBold ? 1 : 0);
+        command.Parameters.AddWithValue("$i", item.IsItalic ? 1 : 0);
+        command.Parameters.AddWithValue("$color", (int)TodoBoardOrder.NormalizeStoredColor(item.TextColor));
+        if (command.ExecuteNonQuery() > 0) return;
+        command.Parameters.RemoveAt("$id");
+        command.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($t,$v,$o,$c,$d,$b,$i,$color)";
+        command.ExecuteNonQuery();
     }
 
     /// <summary>整体重写 sort_order，而不是相邻交换：历史脏数据（重复或空缺的序号）不会让顺序错乱。</summary>

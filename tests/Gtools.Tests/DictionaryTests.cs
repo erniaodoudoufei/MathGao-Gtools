@@ -76,6 +76,42 @@ public sealed class DictionaryTests
         Assert.Contains("q=take%20off", DictionaryService.YoudaoUrl("take off"));
         Assert.EndsWith("/take%20off", DictionaryService.FreeDictionaryUrl("take off"));
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LookupKeepsTheWorkingProviderWhenTheOtherFails(bool chineseWorks)
+    {
+        var urls = new List<string>();
+        var service = new DictionaryService((url, _) =>
+        {
+            urls.Add(url);
+            var chinese = url == DictionaryService.YoudaoUrl("focus");
+            return chinese == chineseWorks
+                ? Task.FromResult<string?>(Fixture(chinese ? "youdao-synthetic.json" : "freedict-synthetic.json"))
+                : Task.FromException<string?>(new HttpRequestException("synthetic"));
+        });
+        var result = await service.LookupAsync("focus");
+        Assert.Equal(new[] { DictionaryService.YoudaoUrl("focus"), DictionaryService.FreeDictionaryUrl("focus") }, urls);
+        Assert.Equal(chineseWorks ? "有道词典" : "dictionaryapi.dev", Assert.Single(result.Sources));
+        Assert.Equal(chineseWorks, result.Meaning.Length > 0);
+        Assert.Equal(!chineseWorks, result.EnglishDefinition.Length > 0);
+        Assert.NotEmpty(result.Examples);
+    }
+
+    [Fact]
+    public async Task LookupPropagatesCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var service = new DictionaryService(async (_, token) =>
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return null;
+        });
+        var pending = service.LookupAsync("focus", cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+    }
 }
 
 public sealed class MonitorPlacementTests

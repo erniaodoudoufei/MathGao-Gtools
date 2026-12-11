@@ -13,6 +13,11 @@ namespace Gtools.Core;
 public sealed class DictionaryService
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(12) };
+    private readonly Func<string, CancellationToken, Task<string?>> _get;
+
+    public DictionaryService() : this(GetAsync) { }
+
+    internal DictionaryService(Func<string, CancellationToken, Task<string?>> get) => _get = get;
 
     public static string YoudaoUrl(string word) => $"https://dict.youdao.com/jsonapi?q={Uri.EscapeDataString(word)}";
     public static string FreeDictionaryUrl(string word) => $"https://api.dictionaryapi.dev/api/v2/entries/en/{Uri.EscapeDataString(word)}";
@@ -21,9 +26,10 @@ public sealed class DictionaryService
     {
         var query = word.Trim();
         if (string.IsNullOrWhiteSpace(query)) return Empty(query);
-        var youdao = SafeAsync(async () => ParseYoudao(await GetAsync(YoudaoUrl(query), token), query));
-        var english = SafeAsync(async () => ParseFreeDictionary(await GetAsync(FreeDictionaryUrl(query), token), query));
+        var youdao = SafeAsync(async () => ParseYoudao(await _get(YoudaoUrl(query), token), query), token);
+        var english = SafeAsync(async () => ParseFreeDictionary(await _get(FreeDictionaryUrl(query), token), query), token);
         await Task.WhenAll(youdao, english);
+        token.ThrowIfCancellationRequested();
         var a = youdao.Result; var b = english.Result;
         var sources = new List<string>();
         if (a is not null) sources.Add("有道词典");
@@ -47,10 +53,11 @@ public sealed class DictionaryService
         return response.IsSuccessStatusCode ? await response.Content.ReadAsStringAsync(token) : null;
     }
 
-    private static async Task<DictionaryLookup?> SafeAsync(Func<Task<DictionaryLookup?>> action)
+    private static async Task<DictionaryLookup?> SafeAsync(Func<Task<DictionaryLookup?>> action, CancellationToken token)
     {
         try { return await action(); }
-        catch (Exception ex) { DiagnosticLog.Write("dictionary", "lookup.failed", ex.Message, "Warning"); return null; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex) { DiagnosticLog.Write("dictionary", "lookup.failed", ex.GetType().Name, "Warning"); return null; }
     }
 
     /// <summary>有道 jsonapi：ec 是英汉词条，blng_sents_part 是双语例句，exam_type 是考试标签。</summary>

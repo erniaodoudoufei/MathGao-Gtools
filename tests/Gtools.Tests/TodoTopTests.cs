@@ -18,7 +18,7 @@ public sealed class TodoTopTests
         var before=panel.Db.ListTodo();var target=before[index];
         var oldWidth=panel.Window.Width;var oldLeft=panel.Settings.MonitorLeft;var oldTop=panel.Settings.MonitorTop;
         panel.Scroll.ScrollToBottom();panel.Layout();Assert.True(panel.Scroll.VerticalOffset>0);
-        var buttons=panel.Buttons(index);Assert.Equal(new[]{"加粗","更多","删除","编辑","倾斜","文字颜色","一键置顶"},buttons.Select(b=>b.ToolTip));
+        var buttons=panel.Buttons(index);Assert.Equal(new[]{"加粗","更多","删除","编辑","倾斜","红色","橙色","绿色","蓝色","紫色","一键置顶"},buttons.Select(b=>b.ToolTip));
         panel.Button(index,"一键置顶").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));panel.Drain();panel.Layout();
         var expected=new[]{target.Id}.Concat(before.Where(x=>x.Id!=target.Id).Select(x=>x.Id));
         Assert.Equal(expected,panel.Db.ListTodo().Select(x=>x.Id));Assert.InRange(panel.Scroll.VerticalOffset,0,1);
@@ -118,9 +118,9 @@ public sealed class TodoTopTests
         public T Field<T>(string name)=>(T)typeof(FloatingDockWindow).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(Window)!;
         public object? Invoke(string name,params object[] args)=>typeof(FloatingDockWindow).GetMethod(name,BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(Window,args);
         // A row holds two button groups: the hover strip (编辑/更多/删除) and the collapsible tool line below it.
-        public Grid Row(int row)=>(Grid)Rows.Children[row];
+        public Grid Row(int row)=>Rows.Children.OfType<Grid>().ElementAt(row);
         public long IdAt(int row)=>(long)Row(row).Tag;
-        public int Index(long id)=>Enumerable.Range(0,Rows.Children.Count).Single(i=>IdAt(i)==id);
+        public int Index(long id)=>Rows.Children.OfType<Grid>().Select((row,index)=>(row,index)).Single(x=>Equals(x.row.Tag,id)).index;
         public TodoItem ItemAt(int row)=>Db.ListTodo().Single(x=>x.Id==IdAt(row));
         public bool Drop(long source,long target,bool after)
         {
@@ -134,7 +134,13 @@ public sealed class TodoTopTests
         public GtoolsSettings ReadSavedSettings()
         {
             Store.SaveAsync().GetAwaiter().GetResult();
-            var reopened=new SettingsStore(SettingsFile);reopened.LoadAsync().GetAwaiter().GetResult();return reopened.Current;
+            return ReopenSettings().Current;
+        }
+        public SettingsStore ReopenSettings()
+        {
+            var reopened=new SettingsStore(SettingsFile);
+            reopened.LoadAsync().GetAwaiter().GetResult();
+            return reopened;
         }
         public StackPanel Actions(int row)=>Row(row).Children.OfType<StackPanel>().First();
         public StackPanel Tools(int row)=>Row(row).Children.OfType<StackPanel>().Last();
@@ -185,8 +191,9 @@ public sealed class TodoTopTests
             public override bool IsDisposed=>false;
         }
         public void Refresh()=>typeof(FloatingDockWindow).GetMethod("RefreshTodo",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(Window,null);
-        public Border Palette(long id)=>(Border)typeof(FloatingDockWindow).GetMethod("BuildTodoColorPalette",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(Window,new object[]{id})!;
-        public string FirstText()=>((Grid)Rows.Children[0]).Children.OfType<TextBlock>().Single().Text;
+        public Button[] Swatches(int row)=>Tools(row).Children.OfType<Button>().Where(x=>x.Tag is TodoTextColor).ToArray();
+        public Button Swatch(int row,TodoTextColor color)=>Swatches(row).Single(x=>Equals(x.Tag,color));
+        public string FirstText()=>Row(0).Children.OfType<TextBlock>().Single().Text;
         public void Layout(){Root.Measure(new Size(262,double.PositiveInfinity));Root.Arrange(new Rect(0,0,262,Root.DesiredSize.Height));Root.UpdateLayout();}
         public void Dispose()
         {

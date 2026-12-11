@@ -10,12 +10,12 @@ namespace Gtools.Tests;
 [Collection(TodoUiTestCollection.Name)]
 public sealed class TodoStyleUiTests
 {
-    private static TextBlock Text(TodoTopTests.TodoPanel panel,int row)=>((Grid)panel.Rows.Children[row]).Children.OfType<TextBlock>().Single();
+    private static TextBlock Text(TodoTopTests.TodoPanel panel,int row)=>panel.Row(row).Children.OfType<TextBlock>().Single();
     private static void Click(Button button)=>button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     private static void Color(TodoTopTests.TodoPanel panel,int row,TodoTextColor color)
     {
-        var palette=panel.Palette(panel.IdAt(row));
-        Click(((UniformGrid)palette.Child).Children.OfType<Button>().Single(x=>Equals(x.Tag,color)));
+        if(panel.Tools(row).Visibility!=Visibility.Visible)Click(panel.Button(row,"更多"));
+        Click(panel.Swatch(row,color));
     }
 
     [Fact]
@@ -37,24 +37,38 @@ public sealed class TodoStyleUiTests
     {
         var id=panel.IdAt(1);panel.Db.SetTodoDone(id,true);panel.Refresh();var row=panel.Index(id);
         Click(panel.Button(row,"加粗"));Click(panel.Button(row,"倾斜"));
-        var defaultColor=((SolidColorBrush)Text(panel,0).Foreground).Color;
+        var palette=Enum.GetValues<TodoTextColor>().Where(TodoBoardOrder.IsPaletteColor).ToArray();
         var distinct=new HashSet<System.Windows.Media.Color>();
-        foreach(var color in Enum.GetValues<TodoTextColor>())
+        foreach(var color in palette)
         {
             Color(panel,row,color);var item=panel.ItemAt(row);var text=Text(panel,row);
             Assert.Equal(color,item.TextColor);Assert.True(item.IsBold);Assert.True(item.IsItalic);
             Assert.Equal(.65,text.Opacity);Assert.Equal(TextDecorations.Strikethrough,text.TextDecorations);
             Assert.Equal(FontWeights.Bold,text.FontWeight);Assert.Equal(FontStyles.Italic,text.FontStyle);
             var brush=(SolidColorBrush)text.Foreground;distinct.Add(brush.Color);
-            Assert.Equal(brush.Color,((SolidColorBrush)panel.Button(row,"文字颜色").Foreground).Color);
-            var palette=panel.Palette(item.Id);var buttons=((UniformGrid)palette.Child).Children.OfType<Button>().ToArray();
-            Assert.Equal(6,buttons.Length);Assert.Equal(new Thickness(2),buttons.Single(x=>Equals(x.Tag,color)).BorderThickness);
+            Assert.Equal(brush.Color,((SolidColorBrush)panel.Swatch(row,color).Foreground).Color);
+            var buttons=panel.Swatches(row);
+            Assert.Equal(palette,buttons.Select(x=>(TodoTextColor)x.Tag));
+            Assert.Same(panel.Swatch(row,color),Assert.Single(buttons.Where(x=>x.BorderThickness==new Thickness(1))));
+            Assert.Equal(Visibility.Visible,panel.Tools(row).Visibility);Assert.False(panel.Field<Popup>("_todoColorPopup").IsOpen);
         }
-        Assert.Equal(6,distinct.Count);Color(panel,row,TodoTextColor.Default);Assert.Equal(defaultColor,((SolidColorBrush)Text(panel,row).Foreground).Color);
+        Assert.Equal(5,distinct.Count);
         var check=panel.Row(row).Children.OfType<CheckBox>().Single();check.IsChecked=false;
         row=panel.Index(id);Assert.Equal(1,Text(panel,row).Opacity);Assert.Null(Text(panel,row).TextDecorations);
         Assert.True(panel.ItemAt(row).IsBold);Assert.True(panel.ItemAt(row).IsItalic);
     },theme);
+
+    [Fact]
+    public Task ClickingCurrentInlineColorLeavesTheRowAndOrderIntact()=>TodoTopTests.OnSta(panel=>
+    {
+        var id=panel.IdAt(2);Click(panel.Button(2,"更多"));
+        Click(panel.Swatch(2,TodoTextColor.Purple));var row=panel.Index(id);
+        var before=panel.Db.ListTodo();var visual=panel.Row(row);var selected=panel.Swatch(row,TodoTextColor.Purple);
+        Assert.Equal(new Thickness(1),selected.BorderThickness);
+        Click(selected);
+        Assert.Equal(before,panel.Db.ListTodo());Assert.Same(visual,panel.Row(row));
+        Assert.Equal(Visibility.Visible,panel.Tools(row).Visibility);Assert.False(panel.Field<Popup>("_todoColorPopup").IsOpen);
+    });
 
     [Fact]
     public Task StyledItemSupportsTopMoveDeleteUndoAndRestart()=>TodoTopTests.OnSta(panel=>
@@ -84,22 +98,29 @@ public sealed class TodoStyleUiTests
     [InlineData(1d,MonitorTheme.Dark)][InlineData(1.25d,MonitorTheme.Dark)][InlineData(1.5d,MonitorTheme.Dark)][InlineData(2d,MonitorTheme.Dark)]
     public Task StyledRowsToolLineAndPaletteHaveReadableNonOverlappingDpiLayout(double scale,MonitorTheme theme)=>TodoTopTests.OnSta(panel=>
     {
-        var colors=Enum.GetValues<TodoTextColor>();
+        var colors=Enum.GetValues<TodoTextColor>().Where(TodoBoardOrder.IsPaletteColor).ToArray();
         var items=panel.Db.ListTodo();
         for(var i=0;i<items.Count;i++)panel.Db.UpdateTodoStyle(items[i].Id,i%2==0,i%3==0,colors[i%colors.Length]);
         panel.Settings.TodoVisibleRows=12;panel.Refresh();VisualTreeHelper.SetRootDpi(panel.Root,new DpiScale(scale,scale));panel.Layout();
         for(var rowIndex=0;rowIndex<items.Count;rowIndex++)
         {
             // Collapsed by default: the styled text gets the whole row (previously ~100px beside seven buttons).
-            Assert.Equal(7,panel.Buttons(rowIndex).Length);Assert.True(Text(panel,rowIndex).ActualWidth>=180);
+            Assert.Equal(11,panel.Buttons(rowIndex).Length);Assert.True(Text(panel,rowIndex).ActualWidth>=180);
             panel.AssertRowLayout(rowIndex);
             Click(panel.Button(rowIndex,"更多"));panel.Layout();
-            Assert.Equal(Visibility.Visible,panel.Tools(rowIndex).Visibility);Assert.True(Text(panel,rowIndex).ActualWidth>=140);
+            Assert.Equal(Visibility.Visible,panel.Tools(rowIndex).Visibility);Assert.True(Text(panel,rowIndex).ActualWidth>=120);
             panel.AssertRowLayout(rowIndex);
+            Assert.DoesNotContain(panel.Swatches(rowIndex),button=>Equals(button.Tag,TodoTextColor.Default));
+            Assert.Equal(17,panel.Tools(rowIndex).ActualHeight);
         }
-        var palette=panel.Palette(items[0].Id);VisualTreeHelper.SetRootDpi(palette,new DpiScale(scale,scale));
-        palette.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));palette.Arrange(new Rect(palette.DesiredSize));palette.UpdateLayout();
-        Assert.True(palette.ActualWidth<=262);Assert.Equal(6,((UniformGrid)palette.Child).Children.Count);
+        Click(panel.Button(0,"更多"));panel.Scroll.ScrollToTop();panel.Layout();
+        foreach(var swatch in panel.Swatches(0))
+        {
+            var point=swatch.TranslatePoint(new Point(swatch.ActualWidth/2,swatch.ActualHeight/2),panel.Root);
+            var hit=VisualTreeHelper.HitTest(panel.Root,point)?.VisualHit;
+            while(hit is not null&&!ReferenceEquals(hit,swatch))hit=VisualTreeHelper.GetParent(hit);
+            Assert.Same(swatch,hit);
+        }
         var destination=Environment.GetEnvironmentVariable("GTOOLS_TODO_STYLE_PREVIEW_ROOT");
         if(string.IsNullOrWhiteSpace(destination))return;
         Directory.CreateDirectory(destination);
@@ -109,6 +130,6 @@ public sealed class TodoStyleUiTests
             bitmap.Render(visual);var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));
             using var file=File.Create(Path.Combine(destination,$"{name}-{theme}-{scale*100:0}.png"));encoder.Save(file);
         }
-        Save(panel.Root,"todo-style");Save(palette,"palette");
+        Save(panel.Root,"todo-inline-colors");
     },theme);
 }

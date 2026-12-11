@@ -14,6 +14,7 @@ public sealed class TodoUndoHistory(LocalDatabase db, int capacity = 20)
     public bool CanUndo => _steps.Count > 0;
     public int Count => _steps.Count;
     public string? NextDescription => _steps.Last?.Value.Description;
+    internal void Clear() => _steps.Clear();
 
     /// <returns>被删除的条目；id 不存在时返回 null，且不产生撤销记录。</returns>
     public TodoItem? Delete(long id)

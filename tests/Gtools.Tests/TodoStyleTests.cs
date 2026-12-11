@@ -18,24 +18,25 @@ public sealed class TodoStyleTests : IDisposable
         var after=Database().ListTodo();
         Assert.Equal(before[0] with{IsBold=bold,IsItalic=italic,TextColor=TodoTextColor.Purple},after[0]);
         Assert.Equal(before[1],after[1]);
-        db.UpdateTodoStyle(id,false,false,TodoTextColor.Default);Assert.Equal(before,Database().ListTodo());
+        db.UpdateTodoStyle(id,false,false,TodoTextColor.Red);Assert.Equal(before,Database().ListTodo());
     }
 
     [Fact]
     public void AllPaletteColorsSurviveDoneTextAndOrderChanges()
     {
         var db=Database();
-        foreach(var color in Enum.GetValues<TodoTextColor>())
+        var colors=Enum.GetValues<TodoTextColor>().Where(TodoBoardOrder.IsPaletteColor).ToArray();
+        foreach(var color in colors)
         {
             var id=db.AddTodo("合成颜色");db.UpdateTodoStyle(id,true,true,color);
             db.SetTodoDone(id,true);db.SetTodoDone(id,false);db.UpdateTodoText(id,"合成编辑");
         }
         db.ReorderTodo(db.ListTodo().Select(x=>x.Id).Reverse().ToArray());
         var restored=Database().ListTodo();
-        Assert.Equal(Enumerable.Reverse(Enum.GetValues<TodoTextColor>()),restored.Select(x=>x.TextColor));
+        Assert.Equal(Enumerable.Reverse(colors),restored.Select(x=>x.TextColor));
         Assert.All(restored,x=>{Assert.True(x.IsBold);Assert.True(x.IsItalic);Assert.False(x.IsDone);Assert.Equal("合成编辑",x.Text);});
         var plainId=db.AddTodo("合成默认");var plain=db.ListTodo().Single(x=>x.Id==plainId);
-        Assert.False(plain.IsBold);Assert.False(plain.IsItalic);Assert.Equal(TodoTextColor.Default,plain.TextColor);
+        Assert.False(plain.IsBold);Assert.False(plain.IsItalic);Assert.Equal(TodoTextColor.Red,plain.TextColor);
     }
 
     [Fact]
@@ -53,7 +54,13 @@ public sealed class TodoStyleTests : IDisposable
         }
         var db=Database();var before=Assert.Single(db.ListTodo());
         Assert.Equal(new TodoItem(42,"合成旧任务",true,8,DateTimeOffset.Parse("2026-10-01T12:00:00+08:00"),
-            DateTimeOffset.Parse("2026-10-02T12:00:00+08:00")),before);
+            DateTimeOffset.Parse("2026-10-02T12:00:00+08:00"),TextColor:TodoTextColor.Blue),before);
+        using(var connection=new SqliteConnection($"Data Source={File};Pooling=False"))
+        {
+            connection.Open();using var command=connection.CreateCommand();
+            command.CommandText="SELECT text_color FROM todo_items WHERE id=42";
+            Assert.Equal((long)TodoTextColor.Blue,command.ExecuteScalar());
+        }
         db.UpdateTodoStyle(42,true,true,TodoTextColor.Green);
         Assert.Equal(before with{IsBold=true,IsItalic=true,TextColor=TodoTextColor.Green},Assert.Single(Database().ListTodo()));
     }
@@ -79,7 +86,7 @@ public sealed class TodoStyleTests : IDisposable
         Assert.Equal(before,db.ListTodo());
         using var connection=new SqliteConnection($"Data Source={File};Pooling=False");connection.Open();
         using var command=connection.CreateCommand();command.CommandText="UPDATE todo_items SET text_color=99";command.ExecuteNonQuery();
-        Assert.Equal(TodoTextColor.Default,Assert.Single(db.ListTodo()).TextColor);
+        Assert.Equal(TodoTextColor.Blue,Assert.Single(db.ListTodo()).TextColor);
         db.UpdateTodoStyle(long.MaxValue,true,true,TodoTextColor.Red);Assert.Single(db.ListTodo());
     }
 }

@@ -9,12 +9,13 @@ namespace Gtools.App;
 internal sealed partial class FloatingDockWindow
 {
     private static readonly (TodoTextColor Color,string Label)[] TodoColors =
-    [ (TodoTextColor.Default,"默认"), (TodoTextColor.Red,"红色"), (TodoTextColor.Orange,"橙色"),
+    [ (TodoTextColor.Red,"红色"), (TodoTextColor.Orange,"橙色"),
       (TodoTextColor.Green,"绿色"), (TodoTextColor.Blue,"蓝色"), (TodoTextColor.Purple,"紫色") ];
     private TodoTextColor _newTodoColor;
     private Button _newTodoColorButton=null!;
     private TodoTextColor[] _todoGroups=[];
     private IReadOnlyList<TodoItem> _todoDragItems=[];
+    private readonly Dictionary<TodoTextColor,(Button Button,TodoItem Representative)> _todoGroupHeaders=new();
 
     private Grid BuildTodoEntry()
     {
@@ -23,7 +24,8 @@ internal sealed partial class FloatingDockWindow
         _newTodoColorButton=IconButton("新建颜色","●",(_,_)=>ShowNewTodoPalette());
         _newTodoColorButton.Width=28;_newTodoColorButton.Height=21;_newTodoColorButton.FontSize=14;
         _newTodoColorButton.Background=_theme.InputBackground;_newTodoColorButton.BorderBrush=_theme.Border;
-        _newTodoColorButton.BorderThickness=new Thickness(1);SelectNewTodoColor(TodoTextColor.Default);
+        _newTodoColorButton.BorderThickness=new Thickness(1);
+        SelectNewTodoColor(TodoBoardOrder.ResolveNewColor(_settings.TodoLastAddedColor));
         Grid.SetColumn(_newTodoColorButton,1);grid.Children.Add(_newTodoColorButton);return grid;
     }
 
@@ -35,17 +37,96 @@ internal sealed partial class FloatingDockWindow
         System.Windows.Automation.AutomationProperties.SetName(_newTodoColorButton,(string)_newTodoColorButton.ToolTip);
     }
 
+    private void RememberAddedTodoColor()
+    {
+        if (_settings.TodoLastAddedColor == (int)_newTodoColor) return;
+        _settings.TodoLastAddedColor = (int)_newTodoColor;
+        _ = SaveTodoGroupsAsync("新建颜色记忆保存失败");
+    }
+
     private void ShowNewTodoPalette()
     {
         _todoColorPopup.IsOpen=false;_todoColorPopup.PlacementTarget=_newTodoColorButton;
+        _todoColorPopup.Child=BuildTodoColorMenu();_todoColorPopup.IsOpen=true;
+    }
+
+    private Border BuildTodoColorMenu()
+    {
         var palette=BuildTodoPalette(_newTodoColor,color=>{SelectNewTodoColor(color);Activate();_todoInput.Focus();});
         var colors=palette.Child;palette.Child=null;
         var menu=new StackPanel();menu.Children.Add(colors);
-        var order=new Button{Content="调整颜色顺序",Margin=new Thickness(2,4,2,2),Padding=new Thickness(4,2,4,2),
-            Foreground=_theme.Foreground,Background=_theme.InputBackground,BorderBrush=_theme.Border};
-        order.Click+=(_,_)=>_todoColorPopup.Child=BuildTodoGroupMenu();
-        menu.Children.Add(order);palette.Child=menu;
-        _todoColorPopup.Child=palette;_todoColorPopup.IsOpen=true;
+        void AddAction(string label,Action action)
+        {
+            var button=new Button{Content=label,Margin=new Thickness(2,2,2,2),Padding=new Thickness(4,2,4,2),
+                Foreground=_theme.Foreground,Background=_theme.InputBackground,BorderBrush=_theme.Border};
+            button.Click+=(_,_)=>action();menu.Children.Add(button);
+        }
+        AddAction("调整颜色顺序",()=>_todoColorPopup.Child=BuildTodoGroupMenu());
+        AddAction("收起所有非红色组",()=>SetAllTodoGroupsCollapsed(true));
+        AddAction("展开所有非红色组",()=>SetAllTodoGroupsCollapsed(false));
+        palette.Child=menu;return palette;
+    }
+
+    private static string TodoGroupName(TodoTextColor color)=>TodoColors.First(x=>x.Color==color).Label;
+
+    private Button BuildTodoGroupHeader(TodoTextColor color,int count,bool collapsed)
+    {
+        var name=TodoGroupName(color);
+        var label=$"{(collapsed?"展开":"收起")}{name}组，{count}项";
+        var button=IconButton(label,"",(_,_)=>ToggleTodoGroup(color));
+        button.Width=double.NaN;button.Height=TodoToolsToggleHeight;button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+        button.Margin=new Thickness(0,1,0,1);button.Background=_theme.InputBackground;
+        button.BorderBrush=_theme.Border;button.BorderThickness=new Thickness(0,1,0,0);
+        // Give the blank trailing area a rendered hit surface as well as the label.
+        var content=new StackPanel{Orientation=Orientation.Horizontal,Background=Brushes.Transparent};
+        content.Children.Add(new TextBlock{Text=collapsed?"▸":"▾",Width=20,FontSize=13,TextAlignment=TextAlignment.Center,Foreground=_theme.Foreground,VerticalAlignment=VerticalAlignment.Center});
+        content.Children.Add(new TextBlock{Text="●",Foreground=TodoColorBrush(color),Margin=new Thickness(1,0,5,0),VerticalAlignment=VerticalAlignment.Center});
+        content.Children.Add(new TextBlock{Text=$"{name} · {count}项",FontSize=11.5,Foreground=_theme.Foreground,VerticalAlignment=VerticalAlignment.Center});
+        button.Content=content;
+        System.Windows.Automation.AutomationProperties.SetName(button,label);return button;
+    }
+
+    private bool TodoGroupIsCollapsed(TodoTextColor color)=>color!=TodoTextColor.Red&&
+        _settings.TodoCollapsedColorGroups?.Contains((int)color)==true;
+
+    private void OpenTodoGroupForItem(TodoTextColor color)
+    {
+        if(!TodoGroupIsCollapsed(color))return;
+        WriteTodoCollapsedGroups(TodoBoardOrder.CollapsedGroups(_settings.TodoCollapsedColorGroups).Where(x=>x!=color));
+    }
+
+    private void ToggleTodoGroup(TodoTextColor color)
+    {
+        if(color==TodoTextColor.Red||!TodoBoardOrder.IsPaletteColor(color))return;
+        var collapsed=TodoBoardOrder.CollapsedGroups(_settings.TodoCollapsedColorGroups).ToHashSet();
+        if(!collapsed.Remove(color))collapsed.Add(color);
+        ApplyTodoCollapsedGroups(collapsed);
+        Dispatcher.BeginInvoke(()=>
+        {
+            if(_todoGroupHeaders.TryGetValue(color,out var header))header.Button.BringIntoView();
+        },DispatcherPriority.Loaded);
+    }
+
+    private void SetAllTodoGroupsCollapsed(bool collapse)
+    {
+        _todoColorPopup.IsOpen=false;
+        ApplyTodoCollapsedGroups(collapse?TodoColors.Select(x=>x.Color).Where(x=>x!=TodoTextColor.Red).ToHashSet():[]);
+        if(collapse)_todoScroll.ScrollToTop();
+    }
+
+    private void ApplyTodoCollapsedGroups(HashSet<TodoTextColor> collapsed)
+    {
+        // Closing a group that contains the active inline edit follows the usual save-on-leave behavior.
+        if(_todoEditingId is { } id&&_todoDragItems.Any(x=>x.Id==id&&!x.IsDone&&collapsed.Contains(x.TextColor)))SavePendingTodoEdit();
+        if(_todoToolsId is { } tools&&_todoDragItems.Any(x=>x.Id==tools&&!x.IsDone&&collapsed.Contains(x.TextColor)))_todoToolsId=null;
+        if(WriteTodoCollapsedGroups(collapsed))RefreshTodoKeepingScroll();
+    }
+
+    private bool WriteTodoCollapsedGroups(IEnumerable<TodoTextColor> collapsed)
+    {
+        var saved=TodoBoardOrder.CollapsedGroups(collapsed.Select(x=>(int)x)).Select(x=>(int)x).ToArray();
+        if((_settings.TodoCollapsedColorGroups??[]).SequenceEqual(saved))return false;
+        _settings.TodoCollapsedColorGroups=saved;_ = SaveTodoGroupsAsync("颜色折叠状态保存失败");return true;
     }
 
     private Border BuildTodoGroupMenu()
@@ -85,16 +166,20 @@ internal sealed partial class FloatingDockWindow
     {
         _todoGroups=TodoBoardOrder.Groups(_settings.TodoColorGroupOrder,items);
         var order=_todoGroups.Select(x=>(int)x).ToArray();
-        if(_settings.TodoColorGroupOrder?.SequenceEqual(order)!=true)
+        var collapsed=TodoBoardOrder.CollapsedGroups(_settings.TodoCollapsedColorGroups).Select(x=>(int)x).ToArray();
+        if(_settings.TodoColorGroupOrder?.SequenceEqual(order)!=true||
+            !(_settings.TodoCollapsedColorGroups??[]).SequenceEqual(collapsed))
         {
-            _settings.TodoColorGroupOrder=order;_ = SaveTodoGroupsAsync();
+            _settings.TodoColorGroupOrder=order;
+            _settings.TodoCollapsedColorGroups=collapsed;
+            _ = SaveTodoGroupsAsync();
         }
     }
 
-    private async Task SaveTodoGroupsAsync()
+    private async Task SaveTodoGroupsAsync(string failure="颜色顺序保存失败")
     {
         try{await _store.SaveAsync();}
-        catch(Exception ex){DiagnosticLog.Write("todo","groups.save.failed",ex.GetType().Name,"Error");ShowTodoNotice("颜色顺序保存失败");}
+        catch(Exception ex){DiagnosticLog.Write("todo","groups.save.failed",ex.GetType().Name,"Error");ShowTodoNotice(failure);}
     }
 
     private bool ApplyTodoDrop(TodoDrop drop)
@@ -176,6 +261,12 @@ internal sealed partial class FloatingDockWindow
     private (TodoItem Item,bool After)? TodoTarget(Point point)
     {
         if(!TodoViewport().Contains(point))return null;
+        foreach(var header in _todoGroupHeaders.Values)
+        {
+            var y=header.Button.TranslatePoint(new Point(),_todoScroll).Y;
+            if(point.Y>=y-1&&point.Y<y+header.Button.ActualHeight+1)
+                return _todoDragging?.TextColor==header.Representative.TextColor?null:(header.Representative,false);
+        }
         foreach(var item in _todoDragItems)
         {
             if(!_todoRowViews.TryGetValue(item.Id,out var view))continue;
@@ -209,7 +300,12 @@ internal sealed partial class FloatingDockWindow
             var members=_todoDragItems.Where(x=>!x.IsDone&&x.TextColor==t.Item.TextColor);
             boundary=drop.After?members.Last():members.First();
         }
-        var row=_todoRowViews[boundary.Id].Row;var viewport=TodoViewport();
+        FrameworkElement row;
+        if(drop.Kind==TodoDropKind.Group&&(!drop.After||TodoGroupIsCollapsed(boundary.TextColor))&&
+            _todoGroupHeaders.TryGetValue(boundary.TextColor,out var header))row=header.Button;
+        else if(_todoRowViews.TryGetValue(boundary.Id,out var view))row=view.Row;
+        else{_todoDragOverlay.Visibility=Visibility.Collapsed;return TodoDropKind.None;}
+        var viewport=TodoViewport();
         var y=row.TranslatePoint(new Point(0,drop.After?row.ActualHeight:0),_todoScroll).Y;
         y=Math.Clamp(y,viewport.Top,Math.Max(viewport.Top,viewport.Bottom-2));
         _todoDropLine.Width=viewport.Width;Canvas.SetLeft(_todoDropLine,viewport.Left);Canvas.SetTop(_todoDropLine,y);
@@ -242,6 +338,7 @@ internal sealed partial class FloatingDockWindow
 
     private bool ApplyTodoDropById(TodoItem source,TodoItem target,bool after)
     {
+        if(TodoGroupIsCollapsed(source.TextColor))return false;
         var fresh=_db.ListTodo();
         if(!fresh.Any(x=>x.Id==source.Id&&!x.IsDone&&x.TextColor==source.TextColor)||
             !fresh.Any(x=>x.Id==target.Id&&!x.IsDone&&x.TextColor==target.TextColor))return false;

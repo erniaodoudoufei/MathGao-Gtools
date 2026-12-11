@@ -139,13 +139,17 @@ internal sealed class TranslationWindow : Window
     private readonly Func<bool> _aiAvailable;
     private readonly Func<string,string,string,string,Task<TranslationResult>> _run;
     private readonly Func<string,string,string,Task<IReadOnlyList<ProviderOutcome>>> _compareAll;
+    private TextBox? _lookupSelectionBox;
+    private DictionaryLookupWindow? _lookupWindow;
 
     /// <param name="rawSource">OCR 逐行输出的原文；与 <paramref name="source"/>（已合并折行）不同时提供切换按钮。</param>
     /// <param name="aiAvailable">是否已经填写 AI 接口的 Key；填了才在失败时提供“改用 AI 接口”。</param>
     public TranslationWindow(string source,string sl,string tl,
         Func<string,string,string,string,Task<TranslationResult>> run,
         Func<string,string,string,Task<IReadOnlyList<ProviderOutcome>>> compareAll,
-        Action<string,string,string> saveWord,string? rawSource=null,Func<bool>? aiAvailable=null)
+        Action<string,string,string> saveWord,string? rawSource=null,Func<bool>? aiAvailable=null,
+        Func<string,CancellationToken,Task<DictionaryLookup>>? lookupWord=null,
+        Action<Window,DictionaryLookup,string>? saveLookup=null)
     {
         _run=run;_compareAll=compareAll;_sl=sl;_tl=tl;_paragraphSource=source;_rawSource=rawSource??source;_aiAvailable=aiAvailable??(()=>false);
         Title="Gtools · 截图翻译";Width=900;Height=620;MinWidth=760;MinHeight=500;Topmost=true;
@@ -171,6 +175,7 @@ internal sealed class TranslationWindow : Window
         bar.Children.Add(ActionButton("交换语言",async(_,_)=>await SwapLanguagesAsync()));
         bar.Children.Add(ActionButton("重试",async(_,_)=>await RetryAsync()));
         bar.Children.Add(ActionButton("多引擎对照",async(_,_)=>await CompareAsync()));
+        if (lookupWord is not null && saveLookup is not null) WireDictionaryLookup(bar,lookupWord,saveLookup);
         bar.Children.Add(ActionButton("加入生词本",(_,_)=>saveWord(_source.SelectedText.Length>0?_source.SelectedText:_source.Text,_target.Text,_source.Text)));
         // 合并折行是按版面推断的，列表之类偶尔会并错；这个按钮一键退回 OCR 的逐行原文再翻一次。
         _layoutToggle=ActionButton(RawLinesLabel,async(_,_)=>await ToggleLayoutAsync());
@@ -181,7 +186,51 @@ internal sealed class TranslationWindow : Window
         _youdaoRetry=ActionButton("改用有道",async(_,_)=>await RetryAsync("youdao-web"));_youdaoRetry.Visibility=Visibility.Collapsed;bar.Children.Add(_youdaoRetry);
         Grid.SetRow(bar,3);Grid.SetColumnSpan(bar,3);grid.Children.Add(bar);Content=grid;
         Loaded+=async(_,_)=>{if(_started)return;_started=true;await RetryAsync();};
-        Closed+=(_,_)=>_closed=true;
+        Closed+=(_,_)=>{_closed=true;_lookupWindow?.CancelLookup();};
+    }
+
+    private void WireDictionaryLookup(Panel bar, Func<string,CancellationToken,Task<DictionaryLookup>> lookup,
+        Action<Window,DictionaryLookup,string> save)
+    {
+        async Task LookupAsync(TextBox box)
+        {
+            var word=DictionaryLookupWindow.SelectedWord(box.SelectedText);
+            if (word is null)
+            {
+                new ToastWindow("请在原文或译文中选中一个英文单词。").Show();
+                return;
+            }
+            var context=_source.Text;
+            if (_lookupWindow is null)
+            {
+                var window=new DictionaryLookupWindow(lookup,save){Owner=this,WindowStartupLocation=WindowStartupLocation.Manual};
+                window.Left=Left+Math.Max(0,ActualWidth-window.Width-12);
+                window.Top=Top+56;
+                window.Height=Math.Min(window.Height,Math.Max(window.MinHeight,ActualHeight-68));
+                window.Closed+=(_,_)=>_lookupWindow=null;
+                _lookupWindow=window;
+                window.Show();
+            }
+            _lookupWindow.Activate();
+            await _lookupWindow.QueryAsync(word,context);
+        }
+
+        foreach (var box in new[]{_source,_target})
+        {
+            box.GotKeyboardFocus+=(_,_)=>_lookupSelectionBox=box;
+            var menu=new ContextMenu();
+            var search=new MenuItem{Header="查词"};
+            search.Click+=async(_,_)=>await LookupAsync(box);
+            menu.Items.Add(search);
+            menu.Items.Add(new Separator());
+            foreach (var command in new[]{ApplicationCommands.Undo,ApplicationCommands.Redo,ApplicationCommands.Cut,
+                ApplicationCommands.Copy,ApplicationCommands.Paste,ApplicationCommands.SelectAll})
+                menu.Items.Add(new MenuItem{Command=command,CommandTarget=box});
+            box.ContextMenu=menu;
+        }
+        var button=ActionButton("查词",async(_,_)=>await LookupAsync(_lookupSelectionBox??_source));
+        button.ToolTip="选中一个英文单词后查看词典释义";
+        bar.Children.Add(button);
     }
 
     internal const string RawLinesLabel="按原始换行",ParagraphLabel="合并换行";
@@ -660,7 +709,9 @@ internal sealed class ClipboardWindow : Window
     private readonly TextBox _search=new();private readonly TextBlock _status=Ui.Text("正在加载历史记录…",12);
     private readonly TextBlock _saveStatus=Ui.Text("",12);
     private readonly DispatcherTimer _historyTimer=new(){Interval=TimeSpan.FromMilliseconds(100)};
-    private bool _historyDirty,_pasting;
+    private readonly StackPanel _historyActions=new(){Orientation=Orientation.Horizontal};
+    private readonly Button _pasteButton,_favoriteButton,_deleteButton;
+    private bool _historyDirty,_favoritesOnly,_pasting,_mutating;
     private readonly Func<string,int,IReadOnlyList<ClipboardEntrySummary>> _searchHistory;
     private readonly Func<IntPtr,Task> _pasteToTarget;
     private readonly Action<string> _showWarning;
@@ -672,11 +723,16 @@ internal sealed class ClipboardWindow : Window
     {
         _db=db;_service=service;_returnTo=returnTo;_searchHistory=searchHistory??db.SearchClipboardSummaries;
         _pasteToTarget=pasteToTarget??PasteToTargetAsync;_showWarning=showWarning??(text=>new ToastWindow(text).Show());
-        Title="Gtools · 历史剪贴板";Width=850;Height=520;WindowStartupLocation=WindowStartupLocation.CenterScreen;Topmost=true;BuildColumns();
+        Title="Gtools · 历史剪贴板";Width=850;MinWidth=600;Height=520;WindowStartupLocation=WindowStartupLocation.CenterScreen;Topmost=true;BuildColumns();
         VirtualizingPanel.SetIsVirtualizing(_grid,true);VirtualizingPanel.SetVirtualizationMode(_grid,VirtualizationMode.Recycling);ScrollViewer.SetCanContentScroll(_grid,true);
-        var root=new DockPanel{Margin=new Thickness(8)};var top=new StackPanel{Orientation=Orientation.Horizontal};_search.Width=300;_search.TextChanged+=(_,_)=>QueueRefresh(180);top.Children.Add(_search);
-        top.Children.Add(Ui.Button("粘贴",async(_,_)=>await Paste()));var favoriteButton=Ui.Button("收藏/取消",async(_,_)=>await Favorite());favoriteButton.ToolTip="收藏不会固定置顶，但不会被自动清理。";top.Children.Add(favoriteButton);top.Children.Add(Ui.Button("删除",async(_,_)=>await Delete()));top.Children.Add(Ui.Button("清空未收藏",async(_,_)=>await MutateAsync(_db.ClearClipboard,"正在清理未收藏记录…")));
-        top.Children.Add(Ui.Button(service.Paused?"继续记录":"暂停记录",(s,_)=>{service.Paused=!service.Paused;((Button)s).Content=service.Paused?"继续记录":"暂停记录";}));DockPanel.SetDock(top,Dock.Top);root.Children.Add(top);
+        _pasteButton=Ui.Button("粘贴",async(_,_)=>await Paste());
+        _favoriteButton=Ui.Button("加入常用",async(_,_)=>await Favorite());
+        _deleteButton=Ui.Button("删除",async(_,_)=>await Delete());
+
+        var root=new DockPanel{Margin=new Thickness(8)};
+        var toolbar=BuildToolbar();
+        DockPanel.SetDock(toolbar,Dock.Top);
+        root.Children.Add(toolbar);
         _status.Foreground=Brushes.DimGray;var statusPanel=new StackPanel();statusPanel.Children.Add(_status);statusPanel.Children.Add(_saveStatus);DockPanel.SetDock(statusPanel,Dock.Bottom);root.Children.Add(statusPanel);
         _grid.LoadingRow+=(_,e)=>{if(e.Row.Item is ClipboardViewRow row)_=row.EnsureThumbnailAsync(_db,_lifetime.Token);};
         _grid.MouseDoubleClick+=async(_,_)=>await Paste();_grid.KeyDown+=async(_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Paste();}};root.Children.Add(_grid);Content=root;
@@ -684,10 +740,88 @@ internal sealed class ClipboardWindow : Window
         KeyDown+=(_,e)=>{if(e.Key==Key.Escape)Close();};Loaded+=(_,_)=>_search.Focus();
         // ContentRendered runs only after WPF has painted the toolbar, headers and loading text. The
         // database query therefore cannot produce the empty white client area seen in older builds.
-        ContentRendered+=(_,_)=>{if(_initialLoadStarted)return;_initialLoadStarted=true;QueueRefresh(0);};
-        _historyTimer.Tick+=(_,_)=>{_historyTimer.Stop();if(_refresh is not null||!_initialLoadStarted)return;_historyDirty=false;QueueRefresh(0);};
+        ContentRendered+=(_,_)=>{if(_initialLoadStarted)return;_initialLoadStarted=true;_=QueueRefresh(0);};
+        _historyTimer.Tick+=(_,_)=>{_historyTimer.Stop();if(_refresh is not null||!_initialLoadStarted)return;_historyDirty=false;_=QueueRefresh(0);};
+        _grid.SelectionChanged+=(_,_)=>UpdateSelectionActions();
+        UpdateSelectionActions();
         _service.Updated+=OnUpdated;_service.StateChanged+=OnSaveStateChanged;ShowSaveState();
         Closed+=(_,_)=>{_service.Updated-=OnUpdated;_service.StateChanged-=OnSaveStateChanged;_historyTimer.Stop();_refresh?.Cancel();_lifetime.Cancel();};
+    }
+
+    private DockPanel BuildToolbar()
+    {
+        var toolbar=new DockPanel{Margin=new Thickness(0,0,0,4)};
+        var views=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        var history=new RadioButton{Content="全部历史",IsChecked=true,Margin=new Thickness(0,0,8,0)};
+        var favorites=new RadioButton{Content="★ 常用内容",Margin=new Thickness(0,0,8,0)};
+        history.Checked+=(_,_)=>SwitchView(favoritesOnly:false);
+        favorites.Checked+=(_,_)=>SwitchView(favoritesOnly:true);
+        views.Children.Add(history);
+        views.Children.Add(favorites);
+        DockPanel.SetDock(views,Dock.Left);
+        toolbar.Children.Add(views);
+
+        var actions=new StackPanel{Orientation=Orientation.Horizontal};
+        var clear=Ui.Button("清空未收藏",async(_,_)=>await MutateAsync(_db.ClearClipboard,"正在清理未收藏记录…"));
+        var pause=Ui.Button(_service.Paused?"继续记录":"暂停记录",(sender,_)=>
+        {
+            _service.Paused=!_service.Paused;
+            ((Button)sender).Content=_service.Paused?"继续记录":"暂停记录";
+        });
+        _historyActions.Children.Add(_deleteButton);
+        _historyActions.Children.Add(clear);
+        foreach(var button in new[]{_pasteButton,_favoriteButton,_deleteButton,clear,pause})
+        {
+            button.Padding=new Thickness(6,4,6,4);
+            button.Margin=new Thickness(4,0,0,0);
+        }
+        actions.Children.Add(_pasteButton);
+        actions.Children.Add(_favoriteButton);
+        actions.Children.Add(_historyActions);
+        actions.Children.Add(pause);
+        DockPanel.SetDock(actions,Dock.Right);
+        toolbar.Children.Add(actions);
+
+        SetSearchLabel();
+        _search.VerticalContentAlignment=VerticalAlignment.Center;
+        _search.TextChanged+=(_,_)=>_=QueueRefresh(180);
+        toolbar.Children.Add(_search);
+        return toolbar;
+    }
+
+    private void SwitchView(bool favoritesOnly)
+    {
+        if(_favoritesOnly==favoritesOnly)return;
+        _favoritesOnly=favoritesOnly;
+        _grid.ItemsSource=null;
+        FindHistoryScroll(_grid)?.ScrollToTop();
+        _historyActions.Visibility=favoritesOnly?Visibility.Collapsed:Visibility.Visible;
+        SetSearchLabel();
+        _search.Clear();
+        UpdateSelectionActions();
+        _=QueueRefresh(0);
+    }
+
+    private string ViewName=>_favoritesOnly?"常用内容":"历史记录";
+
+    private void SetSearchLabel()
+    {
+        var label=$"搜索{ViewName}";
+        _search.ToolTip=label;
+        System.Windows.Automation.AutomationProperties.SetName(_search,label);
+    }
+
+    private void UpdateSelectionActions()
+    {
+        var selected=_grid.SelectedItem as ClipboardViewRow;
+        var canAct=!_pasting&&!_mutating;
+        _pasteButton.IsEnabled=canAct&&selected is not null;
+        _favoriteButton.IsEnabled=_pasteButton.IsEnabled;
+        _deleteButton.IsEnabled=_pasteButton.IsEnabled;
+        _historyActions.IsEnabled=canAct;
+        var removing=selected?.IsFavorite==true||_favoritesOnly;
+        _favoriteButton.Content=removing?"移出常用":"加入常用";
+        _favoriteButton.ToolTip=removing?"取消收藏，并保留原历史记录。":"收藏到常用内容，并保护记录免于自动清理。";
     }
     internal void FocusSearch(){Activate();_search.Focus();_search.SelectAll();}
     internal string StatusText=>_status.Text;internal int VisibleRowCount=>_grid.Items.Count;
@@ -708,46 +842,55 @@ internal sealed class ClipboardWindow : Window
         var imageFactory=new FrameworkElementFactory(typeof(Image));imageFactory.SetBinding(Image.SourceProperty,new System.Windows.Data.Binding(nameof(ClipboardViewRow.Thumbnail)));imageFactory.SetValue(Image.StretchProperty,Stretch.Uniform);var template=new DataTemplate{VisualTree=imageFactory};_grid.Columns.Add(new DataGridTemplateColumn{Header="预览",CellTemplate=template,Width=100});
         _grid.Columns.Add(new DataGridTextColumn{Header="内容",Binding=new System.Windows.Data.Binding(nameof(ClipboardViewRow.Preview)),Width=new DataGridLength(1,DataGridLengthUnitType.Star)});_grid.Columns.Add(new DataGridTextColumn{Header="类型",Binding=new System.Windows.Data.Binding(nameof(ClipboardViewRow.Kind)),Width=80});_grid.Columns.Add(new DataGridTextColumn{Header="时间",Binding=new System.Windows.Data.Binding(nameof(ClipboardViewRow.Time)),Width=145});
     }
-    private void QueueRefresh(int delayMilliseconds)
+    private Task QueueRefresh(int delayMilliseconds)
     {
-        if(_lifetime.IsCancellationRequested)return;
+        if(_lifetime.IsCancellationRequested)return Task.CompletedTask;
         _refresh?.Cancel();var cts=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);_refresh=cts;
-        var generation=++_refreshGeneration;var query=_search.Text;if(_grid.ItemsSource is null)_status.Text="正在加载历史记录…";
-        _=RefreshAsync(query,delayMilliseconds,generation,cts);
+        var generation=++_refreshGeneration;
+        if(_grid.ItemsSource is null)
+        {
+            _status.Text=$"正在加载{ViewName}…";
+            _status.Foreground=Brushes.DimGray;
+        }
+        return RefreshAsync(_search.Text,_favoritesOnly,delayMilliseconds,generation,cts);
     }
-    private async Task RefreshAsync(string query,int delayMilliseconds,int generation,CancellationTokenSource owner)
+    private async Task RefreshAsync(string query,bool favoritesOnly,int delayMilliseconds,int generation,CancellationTokenSource owner)
     {
         try
         {
             if(delayMilliseconds>0)await Task.Delay(delayMilliseconds,owner.Token);
-            if(_grid.ItemsSource is not null)_status.Text="正在更新历史记录…";
-            var summaries=await Task.Run(()=>_searchHistory(query,100),owner.Token);
+            owner.Token.ThrowIfCancellationRequested();
+            if(_grid.ItemsSource is not null)_status.Text=$"正在更新{ViewName}…";
+            var summaries=await Task.Run(()=>favoritesOnly?_db.SearchFavoriteClipboardSummaries(query):_searchHistory(query,100),owner.Token);
             owner.Token.ThrowIfCancellationRequested();if(generation!=_refreshGeneration)return;
             // Capture the latest selection/viewport after the query; the user may have scrolled meanwhile.
             var selectedId=(_grid.SelectedItem as ClipboardViewRow)?.Id;
-            var scroll=FindHistoryScroll(_grid);var scrollOffset=scroll?.VerticalOffset??0;
             var previousRows=_grid.Items.OfType<ClipboardViewRow>().ToArray();
-            var anchorIndex=(int)Math.Floor(scrollOffset);var anchorId=anchorIndex<previousRows.Length?previousRows[anchorIndex].Id:(long?)null;
             var existing=previousRows.ToDictionary(x=>x.Id);
-            var rows=summaries.Select(x=>existing.TryGetValue(x.Id,out var row)&&row.Matches(x)?row:new ClipboardViewRow(x)).ToArray();_grid.ItemsSource=rows;
-            if(selectedId is not null)
+            var rows=summaries.Select(x=>existing.TryGetValue(x.Id,out var row)&&row.Matches(x)?row:new ClipboardViewRow(x)).ToArray();
+            if(_grid.ItemsSource is null||!previousRows.SequenceEqual(rows))
             {
-                var selected=rows.FirstOrDefault(x=>x.Id==selectedId.Value);if(selected is not null)_grid.SelectedItem=selected;
-            }
-            if(scroll is not null)
-            {
-                var index=anchorId is {} id?Array.FindIndex(rows,x=>x.Id==id):-1;
-                scroll.ScrollToVerticalOffset(scrollOffset>0&&index>=0?index+scrollOffset-anchorIndex:scrollOffset);
+                var scroll=FindHistoryScroll(_grid);
+                var scrollOffset=previousRows.Length==0?0:scroll?.VerticalOffset??0;
+                var anchorIndex=(int)Math.Floor(scrollOffset);
+                var anchorId=anchorIndex<previousRows.Length?previousRows[anchorIndex].Id:(long?)null;
+                _grid.ItemsSource=rows;
+                _grid.SelectedItem=selectedId is long id?rows.FirstOrDefault(x=>x.Id==id):null;
+                var index=anchorId is long anchor?Array.FindIndex(rows,x=>x.Id==anchor):-1;
+                scroll?.ScrollToVerticalOffset(scrollOffset>0&&index>=0?index+scrollOffset-anchorIndex:scrollOffset);
             }
             Title=$"Gtools · 历史剪贴板 · {_db.DatabaseSizeBytes/1024d/1024:0.0} MB";
-            _status.Text=rows.Length==0?(string.IsNullOrWhiteSpace(query)?"还没有剪贴板记录。":"没有匹配的历史记录。"):$"显示 {rows.Length} 条 · 最近复制或使用优先 · 图片缩略图按需加载";
+            _status.Text=rows.Length>0
+                ?$"显示 {rows.Length} 条 · 最近复制或使用优先 · 图片缩略图按需加载"
+                :!string.IsNullOrWhiteSpace(query)?$"没有匹配的{ViewName}。"
+                :favoritesOnly?"还没有常用内容。在「全部历史」选择记录，再点击「加入常用」。":"还没有剪贴板记录。";
             _status.Foreground=Brushes.DimGray;
             var savedAt=_service.State.LastSavedAt;if(savedAt>0)DiagnosticLog.Write("clipboard","history.updated","历史面板已更新",data:new Dictionary<string,object?>{{"rows",rows.Length},{"sinceSavedMs",Stopwatch.GetElapsedTime(savedAt).TotalMilliseconds}});
         }
         catch(OperationCanceledException) when(owner.IsCancellationRequested){}
         catch(Exception ex)
         {
-            if(!_lifetime.IsCancellationRequested){_grid.ItemsSource=Array.Empty<ClipboardViewRow>();_status.Text="加载失败："+ex.Message;_status.Foreground=Brushes.Firebrick;DiagnosticLog.Write("clipboard","history.load.failed",ex.Message,"Error");}
+            if(!owner.IsCancellationRequested&&generation==_refreshGeneration){_grid.ItemsSource=Array.Empty<ClipboardViewRow>();_status.Text="加载失败："+ex.Message;_status.Foreground=Brushes.Firebrick;DiagnosticLog.Write("clipboard","history.load.failed",ex.Message,"Error");}
         }
         finally{if(ReferenceEquals(_refresh,owner)){_refresh=null;if(_historyDirty&&!_lifetime.IsCancellationRequested&&!_historyTimer.IsEnabled)_historyTimer.Start();}owner.Dispose();}
     }
@@ -757,19 +900,19 @@ internal sealed class ClipboardWindow : Window
     }
     private async Task Paste()
     {
-        if(_pasting||_grid.SelectedItem is not ClipboardViewRow row)return;
-        _pasting=true;
+        if(_pasting||_mutating||_grid.SelectedItem is not ClipboardViewRow row)return;
+        _pasting=true;UpdateSelectionActions();
         try
         {
             _status.Text="正在恢复所选内容…";var entry=await Task.Run(()=>_db.GetClipboard(row.Id),_lifetime.Token);
-            if(entry is null){QueueRefresh(0);return;}
+            if(entry is null){await QueueRefresh(0);return;}
             var result=await _service.RestoreAsync(entry);Close();
             try{await _pasteToTarget(_returnTo);}
             finally{if(result.Warning is not null)_showWarning(result.Warning);}
         }
         catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){}
         catch(Exception ex){_status.Text="恢复失败："+ex.Message;_status.Foreground=Brushes.Firebrick;if(!IsVisible)_showWarning(_status.Text);DiagnosticLog.Write("clipboard","history.restore.failed",ex.Message,"Error");}
-        finally{_pasting=false;}
+        finally{_pasting=false;if(!_lifetime.IsCancellationRequested)UpdateSelectionActions();}
     }
     private static async Task PasteToTargetAsync(IntPtr target)
     {
@@ -780,9 +923,12 @@ internal sealed class ClipboardWindow : Window
     private async Task Delete(){if(_grid.SelectedItem is ClipboardViewRow row)await MutateAsync(()=>_db.DeleteClipboard(row.Id),"正在删除…");}
     private async Task MutateAsync(Action mutation,string status)
     {
-        try{_status.Text=status;await Task.Run(mutation,_lifetime.Token);QueueRefresh(0);}
+        if(_mutating||_pasting)return;
+        _mutating=true;UpdateSelectionActions();
+        try{_status.Text=status;await Task.Run(mutation,_lifetime.Token);await QueueRefresh(0);}
         catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){}
         catch(Exception ex){_status.Text="操作失败："+ex.Message;_status.Foreground=Brushes.Firebrick;DiagnosticLog.Write("clipboard","history.mutate.failed",ex.Message,"Error");}
+        finally{_mutating=false;if(!_lifetime.IsCancellationRequested)UpdateSelectionActions();}
     }
 }
 
@@ -860,7 +1006,7 @@ internal sealed partial class FloatingDockWindow : Window
     private long? _todoToolsId,_todoEditingId;
     private readonly Dictionary<long,TodoRowView> _todoRowViews=new();
     private sealed record TodoRowView(Grid Row,TextBlock? Text,StackPanel Actions,Button More,
-        StackPanel Tools,Button Bold,Button Italic,Button Color)
+        StackPanel Tools,Button Bold,Button Italic)
     {
         public bool Hovered { get; set; }
     }
@@ -1112,10 +1258,12 @@ internal sealed partial class FloatingDockWindow : Window
         Grid.SetColumn(title,0);header.Children.Add(title);
         _todoCount.Foreground=_theme.Muted;_todoCount.Margin=new Thickness(0,0,4,0);_todoCount.VerticalAlignment=VerticalAlignment.Center;
         _todoCount.TextWrapping=TextWrapping.NoWrap;_todoCount.TextTrimming=TextTrimming.CharacterEllipsis;
+        ToolTipService.SetPlacement(_todoCount,PlacementMode.Top);
         Grid.SetColumn(_todoCount,1);header.Children.Add(_todoCount);
         _todoCalendar.Foreground=_theme.Muted;_todoCalendar.Margin=new Thickness(0,0,6,0);
         _todoCalendar.TextWrapping=TextWrapping.NoWrap;_todoCalendar.VerticalAlignment=VerticalAlignment.Center;
         _todoCalendar.FlowDirection=FlowDirection.LeftToRight;
+        ToolTipService.SetPlacement(_todoCalendar,PlacementMode.Top);
         Grid.SetColumn(_todoCalendar,2);header.Children.Add(_todoCalendar);
         _undoButton=IconButton("撤销","↶",(_,_)=>UndoTodo());
         // 刚删完东西的时候要一眼找得到：比旁边的灰色小图标大一号，用主题色。
@@ -1132,6 +1280,7 @@ internal sealed partial class FloatingDockWindow : Window
         _todoInput.Background=_theme.InputBackground;_todoInput.Foreground=_theme.Foreground;
         _todoInput.BorderBrush=_theme.Border;_todoInput.BorderThickness=new Thickness(1);
         _todoInput.ToolTip="输入后按回车添加";
+        ToolTipService.SetPlacement(_todoInput,PlacementMode.Top);
         _todoInput.KeyDown+=(_,e)=>
         {
             if(e.Key==Key.Enter){AddTodo();e.Handled=true;}
@@ -1156,7 +1305,10 @@ internal sealed partial class FloatingDockWindow : Window
         if(text.Length==0)return;
         try
         {
-            var id=_db.AddTodo(text,_newTodoColor);_todoInput.Clear();SelectNewTodoColor(TodoTextColor.Default);
+            var id=_db.AddTodo(text,_newTodoColor);
+            RememberAddedTodoColor();
+            OpenTodoGroupForItem(_newTodoColor);
+            _todoInput.Clear();
             RefreshTodoKeepingScroll();BringTodoIntoView(id);
         }
         catch(Exception ex){DiagnosticLog.Write("todo","add.failed",ex.GetType().Name,"Error");ShowTodoNotice("添加待办失败，请重试");}
@@ -1200,6 +1352,21 @@ internal sealed partial class FloatingDockWindow : Window
         _todoCalendar.Visibility=_notice is null?Visibility.Visible:Visibility.Collapsed;
     }
 
+    internal void PrepareTodoBackup()
+    {
+        if (SavePendingTodoEdit()) RefreshTodoKeepingScroll();
+    }
+
+    internal void ReloadTodoAfterBackup(bool wholeBoard)
+    {
+        if (wholeBoard)
+        {
+            _undo.Clear();
+            _todoToolsId = null;
+        }
+        RefreshTodoKeepingScroll();
+    }
+
     private void RefreshTodo()
     {
         _todoColorPopup.IsOpen=false;
@@ -1212,12 +1379,21 @@ internal sealed partial class FloatingDockWindow : Window
         _todoDragItems=items;
         if(_todoToolsId is { } tools&&items.All(x=>x.Id!=tools))_todoToolsId=null;
         if(_todoEditingId is { } editing&&items.All(x=>x.Id!=editing)){_todoEditingId=null;_todoEditDraft=null;}
-        _todoRowViews.Clear();_todoRows.Children.Clear();
+        _todoRowViews.Clear();_todoGroupHeaders.Clear();_todoRows.Children.Clear();
+        var collapsed=TodoBoardOrder.CollapsedGroups(_settings.TodoCollapsedColorGroups).ToHashSet();
+        var counts=items.Where(x=>!x.IsDone).GroupBy(x=>x.TextColor).ToDictionary(x=>x.Key,x=>x.Count());
         TodoItem? previous=null;
         foreach(var item in TodoBoardOrder.Display(items,_todoGroups))
         {
-            var separate=previous is not null&&!previous.IsDone&&(item.IsDone||item.TextColor!=previous.TextColor);
-            _todoRows.Children.Add(TodoRow(item,items,separate));previous=item;
+            var folded=!item.IsDone&&collapsed.Contains(item.TextColor);
+            if(!item.IsDone&&item.TextColor!=TodoTextColor.Red&&(previous is null||previous.TextColor!=item.TextColor))
+            {
+                var header=BuildTodoGroupHeader(item.TextColor,counts[item.TextColor],folded);
+                _todoGroupHeaders.Add(item.TextColor,(header,item));
+                _todoRows.Children.Add(header);
+            }
+            if(!folded)_todoRows.Children.Add(TodoRow(item,items,item.IsDone&&previous is {IsDone:false}));
+            previous=item;
         }
         if(editorFocused)FocusTodoEditor();
         var pending=items.Count(x=>!x.IsDone);
@@ -1250,7 +1426,7 @@ internal sealed partial class FloatingDockWindow : Window
         // 只挂 Click 的话界面打了勾但数据库没写，重启就丢。
         void Toggled(object? _,RoutedEventArgs __){_db.SetTodoDone(item.Id,check.IsChecked==true);RefreshTodoKeepingScroll();}
         check.Checked+=Toggled;check.Unchecked+=Toggled;
-        Grid.SetColumn(check,0);row.Children.Add(check);
+        row.Children.Add(check);
 
         UIElement content;
         if(editing)content=TodoEditor(item);
@@ -1265,6 +1441,7 @@ internal sealed partial class FloatingDockWindow : Window
                 FontStyle=item.IsItalic?FontStyles.Italic:FontStyles.Normal,
                 TextDecorations=item.IsDone?TextDecorations.Strikethrough:null
             };
+            ToolTipService.SetPlacement(text,PlacementMode.Top);
             text.MouseLeftButtonDown+=(_,e)=>{if(e.ClickCount==2){BeginTodoEdit(item.Id);e.Handled=true;}};
             if(!item.IsDone)
             {
@@ -1297,15 +1474,18 @@ internal sealed partial class FloatingDockWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(edit,"编辑");tools.Children.Add(edit);
         var italic=TodoStyleButton("倾斜","I",item.IsItalic,()=>ChangeTodoStyle(item.Id,x=>x with{IsItalic=!x.IsItalic}));
         italic.FontStyle=FontStyles.Italic;tools.Children.Add(italic);
-        var color=IconButton("文字颜色","●",(_,_)=>{});color.FontSize=12;color.Foreground=TodoColorBrush(item.TextColor);
-        System.Windows.Automation.AutomationProperties.SetName(color,"文字颜色");
-        color.Click+=(_,_)=>
+        foreach(var (color,label) in TodoColors)
         {
-            // One palette at a time; a selection reads the latest item, not a stale row snapshot.
-            _todoColorPopup.IsOpen=false;_todoColorPopup.PlacementTarget=color;
-            _todoColorPopup.Child=BuildTodoColorPalette(item.Id);_todoColorPopup.IsOpen=true;
-        };
-        tools.Children.Add(color);
+            var selected=color==item.TextColor;
+            var swatch=IconButton(label,"●",
+                (_,_)=>ChangeTodoStyle(item.Id,x=>x with{TextColor=color}));
+            swatch.Tag=color;swatch.FontSize=12;swatch.Foreground=TodoColorBrush(color);
+            swatch.Background=selected?_theme.InputBackground:Brushes.Transparent;
+            swatch.BorderBrush=_theme.Foreground;swatch.BorderThickness=new Thickness(selected?1:0);
+            System.Windows.Automation.AutomationProperties.SetName(swatch,label);
+            if(selected)System.Windows.Automation.AutomationProperties.SetItemStatus(swatch,"已选中");
+            tools.Children.Add(swatch);
+        }
         if(!item.IsDone)
         {
             tools.Children.Add(new Border{Width=1,Height=11,Margin=new Thickness(5,0,4,0),Background=_theme.Border,VerticalAlignment=VerticalAlignment.Center});
@@ -1321,7 +1501,7 @@ internal sealed partial class FloatingDockWindow : Window
                 VerticalAlignment=VerticalAlignment.Top,IsHitTestVisible=false,Opacity=.55};
             Grid.SetColumnSpan(line,3);row.Children.Add(line);
         }
-        var view=new TodoRowView(row,content as TextBlock,actions,more,tools,bold,italic,color);
+        var view=new TodoRowView(row,content as TextBlock,actions,more,tools,bold,italic);
         _todoRowViews.Add(item.Id,view);ApplyTodoToolsState(item.Id,view);
         if(!editing)
         {
@@ -1340,6 +1520,7 @@ internal sealed partial class FloatingDockWindow : Window
             Background=_theme.InputBackground,Foreground=_theme.Foreground,
             BorderBrush=_theme.Foreground,BorderThickness=new Thickness(1)
         };
+        ToolTipService.SetPlacement(box,PlacementMode.Top);
         System.Windows.Automation.AutomationProperties.SetName(box,"编辑待办");
         box.KeyDown+=(_,e)=>
         {
@@ -1467,9 +1648,12 @@ internal sealed partial class FloatingDockWindow : Window
             var current=_db.ListTodo().FirstOrDefault(x=>x.Id==id);
             if(current is null)return;
             var updated=change(current);
+            if(updated==current)return;
             if(updated.TextColor!=current.TextColor)
             {
-                _db.ChangeTodoColor(id,updated.TextColor);RefreshTodoKeepingScroll();BringTodoIntoView(id);return;
+                _db.ChangeTodoColor(id,updated.TextColor);
+                if(!current.IsDone)OpenTodoGroupForItem(updated.TextColor);
+                RefreshTodoKeepingScroll();BringTodoIntoView(id);return;
             }
             _db.UpdateTodoStyle(id,updated.IsBold,updated.IsItalic,updated.TextColor);
             // Keep the same visual row and hit targets; styling is not a reorder or an undo step.
@@ -1482,7 +1666,7 @@ internal sealed partial class FloatingDockWindow : Window
                     label.FontStyle=updated.IsItalic?FontStyles.Italic:FontStyles.Normal;
                     label.Foreground=brush;
                 }
-                ApplyTodoButtonState(view.Bold,updated.IsBold);ApplyTodoButtonState(view.Italic,updated.IsItalic);view.Color.Foreground=brush;
+                ApplyTodoButtonState(view.Bold,updated.IsBold);ApplyTodoButtonState(view.Italic,updated.IsItalic);
             }
         }
         catch(Exception ex)
@@ -1490,12 +1674,6 @@ internal sealed partial class FloatingDockWindow : Window
             DiagnosticLog.Write("todo","style.failed",ex.GetType().Name,"Error");
             ShowTodoNotice("样式保存失败，请重试");
         }
-    }
-
-    private Border BuildTodoColorPalette(long id)
-    {
-        var selected=_db.ListTodo().FirstOrDefault(x=>x.Id==id)?.TextColor??TodoTextColor.Default;
-        return BuildTodoPalette(selected,color=>ChangeTodoStyle(id,x=>x with{TextColor=color}));
     }
 
     private Border BuildTodoPalette(TodoTextColor selected,Action<TodoTextColor> apply)
@@ -1509,6 +1687,7 @@ internal sealed partial class FloatingDockWindow : Window
             var button=new Button{Content=content,Tag=color,ToolTip=label,MinWidth=60,Height=26,FontSize=11.5,
                 Margin=new Thickness(2),Padding=new Thickness(4,0,4,0),
                 Background=_theme.InputBackground,BorderBrush=_theme.Border,BorderThickness=new Thickness(color==selected?2:0)};
+            ToolTipService.SetPlacement(button,PlacementMode.Top);
             System.Windows.Automation.AutomationProperties.SetName(button,label);
             button.Click+=(_,_)=>{_todoColorPopup.IsOpen=false;apply(color);};
             grid.Children.Add(button);
@@ -1553,6 +1732,7 @@ internal sealed partial class FloatingDockWindow : Window
         };
         // 不用 IsEnabled=false：默认模板的禁用态会画一个灰色方块，在浮窗里很脏。
         if(!enabled){button.Opacity=.25;button.IsHitTestVisible=false;button.Cursor=Cursors.Arrow;}
+        ToolTipService.SetPlacement(button,PlacementMode.Top);
         button.Click+=click;return button;
     }
 
@@ -1574,6 +1754,7 @@ internal sealed partial class FloatingDockWindow : Window
             Background=Brushes.Transparent,BorderThickness=new Thickness(0),Foreground=_theme.Muted,
             Cursor=Cursors.Hand,VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed
         };
+        ToolTipService.SetPlacement(chevron,PlacementMode.Top);
         chevron.Click+=(_,_)=>ToggleTodo();
         Grid.SetColumn(chevron,2);Grid.SetRowSpan(chevron,2);grid.Children.Add(chevron);
 
@@ -1662,7 +1843,7 @@ internal sealed class SettingsWindow : Window
     private readonly TextBox _todoRows=new();
     public event EventHandler? SettingsChanged;
     public SettingsWindow(GtoolsSettings settings,SettingsStore store,Func<CancellationToken,Task<GoogleChannelTestResult>> testGoogle,
-        Func<GtoolsSettings,CancellationToken,Task<string>>? testAi=null)
+        Func<GtoolsSettings,CancellationToken,Task<string>>? testAi=null, Action<Window>? showTodoBackup=null)
     {
         _s=settings;_store=store;_testGoogle=testGoogle;_testAi=testAi;Title="Gtools · 设置";Width=620;Height=680;WindowStartupLocation=WindowStartupLocation.CenterScreen;
         var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};var p=new StackPanel{Margin=new Thickness(16)};scroll.Content=p;
@@ -1698,6 +1879,12 @@ internal sealed class SettingsWindow : Window
         AddCheck(p,"启动时展开待办；折叠后只显示流量条",nameof(_s.TodoExpanded),_s.TodoExpanded);
         AddField(p,"待办最多显示几行（超出后在块内滚动）",_todoRows,_s.TodoVisibleRows.ToString(CultureInfo.InvariantCulture));
         p.Children.Add(Ui.Text("流量条右侧的小箭头可以随时折叠/展开待办；折叠且还有未完成项时箭头上会显示条数。托盘菜单里也有开关。",12));
+        if(showTodoBackup is not null)
+        {
+            var backup=Ui.Button("待办备份…",(_,_)=>showTodoBackup(this));
+            backup.HorizontalAlignment=HorizontalAlignment.Left;
+            p.Children.Add(backup);
+        }
         p.Children.Add(BuildVersionPanel());
         var save=Ui.Button("保存并应用",async(_,_)=>{Apply();await _store.SaveAsync();SettingsChanged?.Invoke(this,EventArgs.Empty);DialogResult=true;});p.Children.Add(save);Content=scroll;
     }

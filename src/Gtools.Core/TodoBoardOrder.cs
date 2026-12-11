@@ -6,10 +6,22 @@ internal sealed record TodoDrop(TodoDropKind Kind, bool After, long[]? ItemIds =
 /// <summary>Projects storage order into the board and resolves drops without changing storage during a preview.</summary>
 internal static class TodoBoardOrder
 {
+    internal static bool IsPaletteColor(TodoTextColor color) => color != TodoTextColor.Default && Enum.IsDefined(color);
+
+    internal static TodoTextColor ResolveNewColor(int? saved) =>
+        saved is int value && IsPaletteColor((TodoTextColor)value) ? (TodoTextColor)value : TodoTextColor.Red;
+
+    internal static TodoTextColor NormalizeStoredColor(TodoTextColor color) =>
+        IsPaletteColor(color) ? color : TodoTextColor.Blue;
+
+    internal static TodoTextColor[] CollapsedGroups(IEnumerable<int>? saved) =>
+        (saved ?? []).Select(x => (TodoTextColor)x).Where(x => x != TodoTextColor.Red && IsPaletteColor(x))
+            .Distinct().OrderBy(x => x).ToArray();
+
     internal static TodoTextColor[] Groups(IEnumerable<int>? saved, IReadOnlyList<TodoItem> items) =>
         new[] { TodoTextColor.Red }
             .Concat(saved is null ? items.Where(x => !x.IsDone).Select(x => x.TextColor) : saved.Select(x => (TodoTextColor)x))
-            .Concat(Enum.GetValues<TodoTextColor>()).Where(x => Enum.IsDefined(x)).Distinct().ToArray();
+            .Concat(Enum.GetValues<TodoTextColor>()).Where(IsPaletteColor).Distinct().ToArray();
 
     internal static TodoItem[] Display(IReadOnlyList<TodoItem> items, IReadOnlyList<TodoTextColor> groups) =>
         groups.SelectMany(color => items.Where(x => !x.IsDone && x.TextColor == color))

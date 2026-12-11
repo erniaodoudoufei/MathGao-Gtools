@@ -39,6 +39,10 @@ public sealed class GtoolsSettings
     public bool TodoExpanded { get; set; } = true;
     public int TodoVisibleRows { get; set; } = 6;
     public int[]? TodoColorGroupOrder { get; set; }
+    public int[] TodoCollapsedColorGroups { get; set; } = [];
+    public int? TodoLastAddedColor { get; set; }
+    public bool TodoBackupEnabled { get; set; } = true;
+    public string TodoBackupDirectory { get; set; } = @"D:\Gtools备份\待办";
 }
 
 public sealed class SettingsStore(string? settingsFile = null)

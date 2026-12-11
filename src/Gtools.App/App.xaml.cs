@@ -18,6 +18,7 @@ public partial class App : System.Windows.Application
     private DashboardWindow? _dashboard;
     private ClipboardWindow? _clipboardWindow;
     private FloatingDockWindow? _dock;
+    private TodoBackupService? _todoBackup;
     private bool _exiting;
     private AppRuntimeOptions _runtime=new(null,false,false,false,false,null,null);
     private readonly DesktopModuleRegistry _modules=new();
@@ -77,6 +78,10 @@ public partial class App : System.Windows.Application
                 _exiting=true;await _modules.DisposeAsync();_clipboard.Dispose();_hotkeys.Dispose();ReleaseMutex();Shutdown(report.Passed?0:1);return;
             }
             RegisterHotkeys();CreateTray();ApplyStartup();await ApplyModulesAsync();
+            var backupIsolation = _runtime.IsTestProfile || _runtime.DataRoot is not null
+                ? Path.Combine(AppPaths.Root, "TodoBackups") : null;
+            _todoBackup = new TodoBackupService(_db, _settings, backupIsolation);
+            _todoBackup.Start();
             if(_runtime.ShowDashboard)ShowDashboard();
             if(_runtime.IsTestProfile&&e.Args.Contains("--longshot-demo"))new LongShotDemoWindow(RunLongShotAsync).Show();
         }
@@ -147,7 +152,8 @@ public partial class App : System.Windows.Application
             var text=OcrTextLayout.Reflow(result.Regions,result.Text);
             var (sl,tl)=LanguageDetector.DetectPair(text);
             // OCR 完成就先打开结果窗；Google/网络失败由窗口内联处理，原文不会随一条错误提示一起消失。
-            new TranslationWindow(text,sl,tl,TranslateAsync,CompareProvidersAsync,SaveWord,result.Text,()=>Router().HasApiKey).Show();
+            new TranslationWindow(text,sl,tl,TranslateAsync,CompareProvidersAsync,SaveWord,result.Text,()=>Router().HasApiKey,
+                _dictionary.LookupAsync,SaveLookedUpWord).Show();
         }
         catch(Exception ex){DiagnosticLog.Write("ocr",translate?"translate.failed":"recognize.failed",ex.Message,"Error");ShowToast("操作失败："+ex.Message,()=>MessageBox.Show(ex.ToString(),"Gtools"));}
         finally{_ocrBusy=false;}
@@ -195,7 +201,17 @@ public partial class App : System.Windows.Application
             try{var lookup=await _dictionary.LookupAsync(trimmed);if(!lookup.IsEmpty)prefill=lookup;}
             catch(Exception ex){DiagnosticLog.Write("vocabulary","prefill.failed",ex.Message,"Warning");}
         }
+        EditAndSaveVocabulary(item,prefill);
+    }
+    private void SaveLookedUpWord(Window owner,DictionaryLookup lookup,string context)
+    {
+        var item=new VocabularyEntry(0,lookup.Word,"",context,"","",DateTimeOffset.Now);
+        EditAndSaveVocabulary(item,lookup,owner);
+    }
+    private void EditAndSaveVocabulary(VocabularyEntry item,DictionaryLookup? prefill,Window? owner=null)
+    {
         var dialog=new VocabularyEditWindow(item,_dictionary,prefill);
+        if(owner is not null)dialog.Owner=owner;
         if(dialog.ShowDialog()==true){_db.AddVocabulary(dialog.Word,dialog.Meaning,dialog.Context,dialog.Tags,dialog.Notes,dialog.Phonetic);ShowToast("已加入生词本");}
     }
     private async Task RunLongShotAsync()
@@ -229,7 +245,13 @@ public partial class App : System.Windows.Application
         var previous=NativeMethods.GetForegroundWindow();var window=new ClipboardWindow(_db,_clipboard!,previous);_clipboardWindow=window;
         window.Closed+=(_,_)=>{if(ReferenceEquals(_clipboardWindow,window))_clipboardWindow=null;};window.Show();window.Activate();
     }
-    private void ShowSettings(){var w=new SettingsWindow(_settings.Current,_settings,_googleTranslation.TestConnectionAsync,TestAiInterfaceAsync);w.SettingsChanged+=async(_,_)=>{ApplyStartup();await ApplyModulesAsync();_dashboard?.Refresh(_settings.Current);await RefreshHealthAsync();};w.ShowDialog();}
+    private void ShowSettings(){var w=new SettingsWindow(_settings.Current,_settings,_googleTranslation.TestConnectionAsync,TestAiInterfaceAsync,ShowTodoBackup);w.SettingsChanged+=async(_,_)=>{ApplyStartup();await ApplyModulesAsync();_dashboard?.Refresh(_settings.Current);await RefreshHealthAsync();};w.ShowDialog();}
+    private void ShowTodoBackup(Window owner)
+    {
+        if (_todoBackup is null) return;
+        _dock?.PrepareTodoBackup();
+        new TodoBackupWindow(_todoBackup, wholeBoard => _dock?.ReloadTodoAfterBackup(wholeBoard)) { Owner = owner }.ShowDialog();
+    }
     private void ShowDiagnostics(){new DiagnosticsWindow(AppPaths.Root,DiagnosticLog.CurrentPath,()=>_modules.GetHealthAsync()).Show();}
     private void ShowToast(string text,Action? click=null)=>Dispatcher.Invoke(()=>new ToastWindow(text,click).Show());
     private async Task ShowHealthAsync(){var statuses=await _modules.GetHealthAsync();var lines=_modules.Modules.Select(m=>$"{Icon(statuses[m.Id].Health)} {m.DisplayName}：{statuses[m.Id].Message}");MessageBox.Show(string.Join(Environment.NewLine,lines),"Gtools · 模块健康状态");}
@@ -244,6 +266,7 @@ public partial class App : System.Windows.Application
     private async void ExitApplication()
     {
         if(_exiting)return;_exiting=true;
+        _todoBackup?.Stop();
         if(_clipboard is not null)
         {
             var drained=await _clipboard.StopAsync();
@@ -252,5 +275,5 @@ public partial class App : System.Windows.Application
         try{await _modules.DisposeAsync();}catch{}if(_tray is not null){_tray.Visible=false;_tray.Dispose();}_clipboard?.Dispose();_hotkeys?.Dispose();_googleTranslation.Dispose();_openAiTranslation?.Dispose();_dock?.Close();ReleaseMutex();Shutdown();
     }
     private void ReleaseMutex(){try{_mutex?.ReleaseMutex();}catch{}finally{_mutex?.Dispose();_mutex=null;}}
-    protected override void OnExit(ExitEventArgs e){try{if(_tray is not null)_tray.Visible=false;}catch{}try{_googleTranslation.Dispose();}catch{}DiagnosticLog.Write("app","exit","Gtools 已退出");ReleaseMutex();base.OnExit(e);}
+    protected override void OnExit(ExitEventArgs e){_todoBackup?.Stop();try{if(_tray is not null)_tray.Visible=false;}catch{}try{_googleTranslation.Dispose();}catch{}DiagnosticLog.Write("app","exit","Gtools 已退出");ReleaseMutex();base.OnExit(e);}
 }
