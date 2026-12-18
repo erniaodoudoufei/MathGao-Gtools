@@ -105,7 +105,7 @@ public sealed class TodoStyleUiTests
         for(var rowIndex=0;rowIndex<items.Count;rowIndex++)
         {
             // Collapsed by default: the styled text gets the whole row (previously ~100px beside seven buttons).
-            Assert.Equal(11,panel.Buttons(rowIndex).Length);Assert.True(Text(panel,rowIndex).ActualWidth>=180);
+            Assert.Equal(12,panel.Buttons(rowIndex).Length);Assert.True(Text(panel,rowIndex).ActualWidth>=180);
             panel.AssertRowLayout(rowIndex);
             Click(panel.Button(rowIndex,"更多"));panel.Layout();
             Assert.Equal(Visibility.Visible,panel.Tools(rowIndex).Visibility);Assert.True(Text(panel,rowIndex).ActualWidth>=120);

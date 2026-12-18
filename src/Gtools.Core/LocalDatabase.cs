@@ -14,7 +14,10 @@ public sealed record ClipboardEntrySummary(long Id, string Kind, string Preview,
     DateTimeOffset CreatedAt, bool HasImage);
 public enum TodoTextColor { Default, Red, Orange, Green, Blue, Purple }
 public sealed record TodoItem(long Id, string Text, bool IsDone, int SortOrder, DateTimeOffset CreatedAt, DateTimeOffset? CompletedAt,
-    bool IsBold = false, bool IsItalic = false, TodoTextColor TextColor = TodoTextColor.Default);
+    bool IsBold = false, bool IsItalic = false, TodoTextColor TextColor = TodoTextColor.Default,
+    // 备份文件按条目的 JSON 计算 SHA256。普通事项不写出这个字段，序列化结果与旧版一字不差，已有备份的校验不受影响。
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool IsDaily = false);
 
 public sealed class LocalDatabase
 {
@@ -87,7 +90,7 @@ public sealed class LocalDatabase
         var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var reader = command.ExecuteReader())
             while (reader.Read()) columns.Add(reader.GetString(1));
-        foreach (var column in new[] { "is_bold", "is_italic", "text_color" })
+        foreach (var column in new[] { "is_bold", "is_italic", "text_color", "is_daily" })
         {
             if (columns.Contains(column)) continue;
             command.CommandText = $"ALTER TABLE todo_items ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0";
@@ -364,14 +367,39 @@ public sealed class LocalDatabase
     public IReadOnlyList<TodoItem> ListTodo()
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color FROM todo_items ORDER BY sort_order, id";
+        cmd.CommandText = "SELECT id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily FROM todo_items ORDER BY sort_order, id";
         using var r = cmd.ExecuteReader(); var list = new List<TodoItem>();
         while (r.Read())
             list.Add(new(r.GetInt64(0), r.GetString(1), r.GetInt64(2) != 0, (int)r.GetInt64(3),
                 DateTimeOffset.Parse(r.GetString(4)), r.IsDBNull(5) ? null : DateTimeOffset.Parse(r.GetString(5)),
                 r.GetInt64(6) != 0, r.GetInt64(7) != 0,
-                r.GetInt64(8) is >= 1 and <= 5 ? (TodoTextColor)r.GetInt64(8) : TodoTextColor.Blue));
+                r.GetInt64(8) is >= 1 and <= 5 ? (TodoTextColor)r.GetInt64(8) : TodoTextColor.Blue,
+                r.GetInt64(9) != 0));
         return list;
+    }
+
+    public void SetTodoDaily(long id, bool daily) =>
+        Execute("UPDATE todo_items SET is_daily=$v WHERE id=$id", ("$v", daily ? 1 : 0), ("$id", id));
+
+    /// <summary>
+    /// 每天重复的事项，勾选只代表「今天做完了」。到了新的一天，把今天之前勾掉的恢复成未完成；
+    /// 排序号不动，所以会回到原来的组和位置。时钟被往回拨时（完成时间晚于今天）不处理。
+    /// </summary>
+    /// <returns>恢复的条数。</returns>
+    public int ResetDailyTodos(DateTime today)
+    {
+        var day = today.Date;
+        var expired = ListTodo()
+            .Where(x => x.IsDaily && x.IsDone && (x.CompletedAt is not { } at || at.ToLocalTime().Date < day))
+            .Select(x => x.Id).ToArray();
+        if (expired.Length == 0) return 0;
+        using var c = Open(); using var tx = c.BeginTransaction();
+        using var cmd = c.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE todo_items SET is_done=0, completed_at=NULL WHERE id=$id AND is_daily=1 AND is_done=1";
+        var id = cmd.Parameters.Add("$id", SqliteType.Integer);
+        foreach (var value in expired) { id.Value = value; cmd.ExecuteNonQuery(); }
+        tx.Commit();
+        return expired.Length;
     }
 
     public void SetTodoDone(long id, bool done) =>
@@ -401,7 +429,8 @@ public sealed class LocalDatabase
 
     public void DeleteTodo(long id) => Execute("DELETE FROM todo_items WHERE id=$id", ("$id", id));
 
-    public void ClearCompletedTodo() => Execute("DELETE FROM todo_items WHERE is_done<>0");
+    // 每天重复的事项勾选后明天还要用，不能被「清除已完成」删掉。
+    public void ClearCompletedTodo() => Execute("DELETE FROM todo_items WHERE is_done<>0 AND is_daily=0");
 
     /// <summary>
     /// 把删掉的条目原样放回去：原 id、原排序号、原勾选状态和时间都保留，所以会回到原来的位置。
@@ -460,7 +489,7 @@ public sealed class LocalDatabase
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "INSERT OR IGNORE INTO todo_items(id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($id,$t,$v,$o,$c,$d,$b,$i,$color)";
+        command.CommandText = "INSERT OR IGNORE INTO todo_items(id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily) VALUES($id,$t,$v,$o,$c,$d,$b,$i,$color,$daily)";
         command.Parameters.AddWithValue("$id", item.Id);
         command.Parameters.AddWithValue("$t", item.Text);
         command.Parameters.AddWithValue("$v", item.IsDone ? 1 : 0);
@@ -470,9 +499,10 @@ public sealed class LocalDatabase
         command.Parameters.AddWithValue("$b", item.IsBold ? 1 : 0);
         command.Parameters.AddWithValue("$i", item.IsItalic ? 1 : 0);
         command.Parameters.AddWithValue("$color", (int)TodoBoardOrder.NormalizeStoredColor(item.TextColor));
+        command.Parameters.AddWithValue("$daily", item.IsDaily ? 1 : 0);
         if (command.ExecuteNonQuery() > 0) return;
         command.Parameters.RemoveAt("$id");
-        command.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color) VALUES($t,$v,$o,$c,$d,$b,$i,$color)";
+        command.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily) VALUES($t,$v,$o,$c,$d,$b,$i,$color,$daily)";
         command.ExecuteNonQuery();
     }
 

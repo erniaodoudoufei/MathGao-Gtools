@@ -1023,10 +1023,15 @@ internal sealed partial class FloatingDockWindow : Window
     private System.Drawing.Point _dragCursor;
     private double _dragWindowLeft,_dragWindowTop;
 
+    // 每天重复的事项在这一天已经按日期复位过了，同一天里不再重复读写数据库。
+    private readonly Func<DateTime> _today;
+    private DateTime? _dailyResetDay;
+
     public FloatingDockWindow(GtoolsSettings settings,SettingsStore store,LocalDatabase db,Func<DateTime>? today=null)
     {
         _settings=settings;_store=store;_db=db;_theme=DockTheme.For(settings.MonitorTheme);
-        _calendar=new TodoCalendarState(today??(()=>DateTime.Today));
+        _today=today??(()=>DateTime.Today);
+        _calendar=new TodoCalendarState(_today);
         _undo=new TodoUndoHistory(db);
         _noticeTimer.Tick+=(_,_)=>ClearTodoNotice();
         _calendarTimer.Tick+=(_,_)=>RefreshTodoCalendar();
@@ -1118,7 +1123,8 @@ internal sealed partial class FloatingDockWindow : Window
         SetCalendarVisible(IsVisible&&TodoVisible);
     }
 
-    // Calendar refresh is independent of the performance sampler and never reloads SQLite rows.
+    // Calendar refresh is independent of the performance sampler and reloads rows only when a new day
+    // actually restores daily todos; otherwise rows, scroll and an in-progress edit stay untouched.
     private void SetCalendarVisible(bool visible)
     {
         if(_calendarDisposed)return;
@@ -1130,6 +1136,8 @@ internal sealed partial class FloatingDockWindow : Window
     {
         if(_calendarDisposed||!_calendar.Refresh())return;
         _todoCalendar.Text=_calendar.Current!.Text;_todoCalendar.ToolTip=_calendar.Current.ToolTip;
+        // 浮窗一直开着跨过了零点：只有真的恢复了每日事项才重建列表，否则行、滚动位置和编辑状态都不动。
+        if(ResetDailyTodosForToday())RefreshTodoKeepingScroll();
     }
 
     private void AttachCalendarEvents()
@@ -1165,6 +1173,7 @@ internal sealed partial class FloatingDockWindow : Window
     private void UpdateChevron()
     {
         if(TodoVisible){_chevron.Content="▾";return;}
+        if(_todoEnabled)ResetDailyTodosForToday();
         var pending=_todoEnabled?_db.ListTodo().Count(x=>!x.IsDone):0;
         _chevron.Content=pending>0?$"▴{pending}":"▴";
     }
@@ -1324,7 +1333,37 @@ internal sealed partial class FloatingDockWindow : Window
     {
         var cleared=_undo.ClearCompleted();
         if(cleared>0)ShowTodoNotice($"已清除 {cleared} 项，可撤销");
+        // 只剩每日事项打着勾时，按钮点了没反应会让人以为坏了，说一句原因。
+        else if(_db.ListTodo().Any(x=>x.IsDaily&&x.IsDone))ShowTodoNotice("每日事项明天自动恢复，不清除");
         RefreshTodo();
+    }
+
+    /// <returns>是否真的有每日事项被恢复（需要重建列表）。</returns>
+    private bool ResetDailyTodosForToday()
+    {
+        var day=_today().Date;
+        if(_dailyResetDay==day)return false;
+        try{var restored=_db.ResetDailyTodos(day);_dailyResetDay=day;return restored>0;}
+        catch(Exception ex){DiagnosticLog.Write("todo","daily.reset.failed",ex.GetType().Name,"Error");return false;}
+    }
+
+    private void ToggleTodoDaily(long id)
+    {
+        try
+        {
+            var current=_db.ListTodo().FirstOrDefault(x=>x.Id==id);
+            if(current is null)return;
+            _db.SetTodoDaily(id,!current.IsDaily);
+            // 把一条很早以前就勾掉的事项改成每日：今天立刻恢复，而不是等到明天。
+            _dailyResetDay=null;
+            ShowTodoNotice(current.IsDaily?"已取消每天重复":"已设为每天重复");
+            RefreshTodoKeepingScroll();
+        }
+        catch(Exception ex)
+        {
+            DiagnosticLog.Write("todo","daily.failed",ex.GetType().Name,"Error");
+            ShowTodoNotice("设置失败，请重试");
+        }
     }
 
     private void UndoTodo()
@@ -1374,6 +1413,7 @@ internal sealed partial class FloatingDockWindow : Window
         var editorFocused=_todoEditor?.IsKeyboardFocusWithin==true;
         if(_todoEditingId is not null&&_todoEditor is not null)_todoEditDraft=_todoEditor.Text;
         _todoEditor=null;
+        ResetDailyTodosForToday();
         var items=_db.ListTodo();
         InitializeTodoGroups(items);
         _todoDragItems=items;
@@ -1434,13 +1474,16 @@ internal sealed partial class FloatingDockWindow : Window
         {
             var text=new TextBlock
             {
-                Text=item.Text,FontSize=11.5,VerticalAlignment=VerticalAlignment.Center,
+                FontSize=11.5,VerticalAlignment=VerticalAlignment.Center,
                 TextTrimming=TextTrimming.CharacterEllipsis,ToolTip=item.Text,
                 Foreground=TodoColorBrush(item.TextColor),Opacity=item.IsDone?.65:1,
                 FontWeight=item.IsBold?FontWeights.Bold:FontWeights.Normal,
                 FontStyle=item.IsItalic?FontStyles.Italic:FontStyles.Normal,
                 TextDecorations=item.IsDone?TextDecorations.Strikethrough:null
             };
+            // 每日事项加 ↻ 前缀，直接拼进同一段文字：不用内联 Run，否则 TextBlock.Text 和无障碍名称会变成空串。
+            text.Text=item.IsDaily?"↻ "+item.Text:item.Text;
+            if(item.IsDaily)text.ToolTip=item.Text+(item.IsDone?"\n今天已完成，明天自动恢复":"\n每天重复：勾选后明天自动恢复");
             ToolTipService.SetPlacement(text,PlacementMode.Top);
             text.MouseLeftButtonDown+=(_,e)=>{if(e.ClickCount==2){BeginTodoEdit(item.Id);e.Handled=true;}};
             if(!item.IsDone)
@@ -1474,6 +1517,8 @@ internal sealed partial class FloatingDockWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(edit,"编辑");tools.Children.Add(edit);
         var italic=TodoStyleButton("倾斜","I",item.IsItalic,()=>ChangeTodoStyle(item.Id,x=>x with{IsItalic=!x.IsItalic}));
         italic.FontStyle=FontStyles.Italic;tools.Children.Add(italic);
+        var daily=TodoStyleButton("每天重复","↻",item.IsDaily,()=>ToggleTodoDaily(item.Id));
+        daily.FontFamily=new FontFamily("Segoe UI Symbol");daily.FontSize=11;tools.Children.Add(daily);
         foreach(var (color,label) in TodoColors)
         {
             var selected=color==item.TextColor;

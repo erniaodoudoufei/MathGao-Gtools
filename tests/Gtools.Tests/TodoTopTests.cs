@@ -18,7 +18,7 @@ public sealed class TodoTopTests
         var before=panel.Db.ListTodo();var target=before[index];
         var oldWidth=panel.Window.Width;var oldLeft=panel.Settings.MonitorLeft;var oldTop=panel.Settings.MonitorTop;
         panel.Scroll.ScrollToBottom();panel.Layout();Assert.True(panel.Scroll.VerticalOffset>0);
-        var buttons=panel.Buttons(index);Assert.Equal(new[]{"加粗","更多","删除","编辑","倾斜","红色","橙色","绿色","蓝色","紫色","一键置顶"},buttons.Select(b=>b.ToolTip));
+        var buttons=panel.Buttons(index);Assert.Equal(new[]{"加粗","更多","删除","编辑","倾斜","每天重复","红色","橙色","绿色","蓝色","紫色","一键置顶"},buttons.Select(b=>b.ToolTip));
         panel.Button(index,"一键置顶").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));panel.Drain();panel.Layout();
         var expected=new[]{target.Id}.Concat(before.Where(x=>x.Id!=target.Id).Select(x=>x.Id));
         Assert.Equal(expected,panel.Db.ListTodo().Select(x=>x.Id));Assert.InRange(panel.Scroll.VerticalOffset,0,1);

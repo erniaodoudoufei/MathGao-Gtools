@@ -29,7 +29,8 @@ public sealed class TodoUndoHistory(LocalDatabase db, int capacity = 20)
     /// <returns>清除的条数；没有已完成项时返回 0，且不产生撤销记录。</returns>
     public int ClearCompleted()
     {
-        var done = db.ListTodo().Where(x => x.IsDone).ToArray();
+        // 与 ClearCompletedTodo 的范围一致：每天重复的事项不清除，也就不进撤销记录。
+        var done = db.ListTodo().Where(x => x.IsDone && !x.IsDaily).ToArray();
         if (done.Length == 0) return 0;
         db.ClearCompletedTodo();
         Push(new TodoUndoStep(done.Length == 1 ? $"清除「{Shorten(done[0].Text)}」" : $"清除 {done.Length} 项已完成", done));
