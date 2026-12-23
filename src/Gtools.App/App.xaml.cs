@@ -19,6 +19,8 @@ public partial class App : System.Windows.Application
     private ClipboardWindow? _clipboardWindow;
     private FloatingDockWindow? _dock;
     private TodoBackupService? _todoBackup;
+    private TodoSyncService? _todoSync;
+    private bool _backupOpen;
     private bool _exiting;
     private AppRuntimeOptions _runtime=new(null,false,false,false,false,null,null);
     private readonly DesktopModuleRegistry _modules=new();
@@ -82,6 +84,13 @@ public partial class App : System.Windows.Application
                 ? Path.Combine(AppPaths.Root, "TodoBackups") : null;
             _todoBackup = new TodoBackupService(_db, _settings, backupIsolation);
             _todoBackup.Start();
+            if (backupIsolation == null)
+            {
+                _todoSync = new TodoSyncService(_db, _settings.Current,
+                    () => _backupOpen || _dock?.EditingTodo == true,
+                    () => _dock?.ReloadTodoAfterBackup(false), text => ShowToast(text));
+                _todoSync.Start();
+            }
             if(_runtime.ShowDashboard)ShowDashboard();
             if(_runtime.IsTestProfile&&e.Args.Contains("--longshot-demo"))new LongShotDemoWindow(RunLongShotAsync).Show();
         }
@@ -132,6 +141,8 @@ public partial class App : System.Windows.Application
         Add(menu,"打开 Gtools",ShowDashboard);Add(menu,"截图 OCR  (Alt+B)",()=>_=RunOcrAsync(false));Add(menu,"截图翻译  (Alt+S)",()=>_=RunOcrAsync(true));Add(menu,"聊天长截图  (Alt+Shift+S)",()=>_=RunLongShotAsync());
         menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());Add(menu,"历史剪贴板  (Ctrl+~)",ShowClipboard);Add(menu,"英语生词本",ShowVocabulary);Add(menu,"显示 / 隐藏待办",ToggleTodo);Add(menu,"模块健康状态",()=>_=ShowHealthAsync());
         if(_runtime.Diagnostics)Add(menu,"桌面测试工具",ShowDiagnostics);
+        if(!_runtime.IsTestProfile && _runtime.DataRoot == null)
+            Add(menu,"课程表待办同步…",()=>_todoSync?.Show(null));
         Add(menu,"设置",ShowSettings);menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());Add(menu,"退出",ExitApplication);
         _tray.ContextMenuStrip=menu;_tray.DoubleClick+=(_,_)=>Dispatcher.Invoke(ShowDashboard);
     }
@@ -245,12 +256,14 @@ public partial class App : System.Windows.Application
         var previous=NativeMethods.GetForegroundWindow();var window=new ClipboardWindow(_db,_clipboard!,previous);_clipboardWindow=window;
         window.Closed+=(_,_)=>{if(ReferenceEquals(_clipboardWindow,window))_clipboardWindow=null;};window.Show();window.Activate();
     }
-    private void ShowSettings(){var w=new SettingsWindow(_settings.Current,_settings,_googleTranslation.TestConnectionAsync,TestAiInterfaceAsync,ShowTodoBackup);w.SettingsChanged+=async(_,_)=>{ApplyStartup();await ApplyModulesAsync();_dashboard?.Refresh(_settings.Current);await RefreshHealthAsync();};w.ShowDialog();}
+    private void ShowSettings(){var w=new SettingsWindow(_settings.Current,_settings,_googleTranslation.TestConnectionAsync,TestAiInterfaceAsync,ShowTodoBackup,_todoSync);w.SettingsChanged+=async(_,_)=>{ApplyStartup();await ApplyModulesAsync();_dashboard?.Refresh(_settings.Current);await RefreshHealthAsync();};w.ShowDialog();}
     private void ShowTodoBackup(Window owner)
     {
         if (_todoBackup is null) return;
         _dock?.PrepareTodoBackup();
-        new TodoBackupWindow(_todoBackup, wholeBoard => _dock?.ReloadTodoAfterBackup(wholeBoard)) { Owner = owner }.ShowDialog();
+        _backupOpen = true;
+        try { new TodoBackupWindow(_todoBackup, wholeBoard => _dock?.ReloadTodoAfterBackup(wholeBoard)) { Owner = owner }.ShowDialog(); }
+        finally { _backupOpen = false; }
     }
     private void ShowDiagnostics(){new DiagnosticsWindow(AppPaths.Root,DiagnosticLog.CurrentPath,()=>_modules.GetHealthAsync()).Show();}
     private void ShowToast(string text,Action? click=null)=>Dispatcher.Invoke(()=>new ToastWindow(text,click).Show());
@@ -266,6 +279,7 @@ public partial class App : System.Windows.Application
     private async void ExitApplication()
     {
         if(_exiting)return;_exiting=true;
+        _todoSync?.Dispose();
         _todoBackup?.Stop();
         if(_clipboard is not null)
         {
@@ -275,5 +289,5 @@ public partial class App : System.Windows.Application
         try{await _modules.DisposeAsync();}catch{}if(_tray is not null){_tray.Visible=false;_tray.Dispose();}_clipboard?.Dispose();_hotkeys?.Dispose();_googleTranslation.Dispose();_openAiTranslation?.Dispose();_dock?.Close();ReleaseMutex();Shutdown();
     }
     private void ReleaseMutex(){try{_mutex?.ReleaseMutex();}catch{}finally{_mutex?.Dispose();_mutex=null;}}
-    protected override void OnExit(ExitEventArgs e){_todoBackup?.Stop();try{if(_tray is not null)_tray.Visible=false;}catch{}try{_googleTranslation.Dispose();}catch{}DiagnosticLog.Write("app","exit","Gtools 已退出");ReleaseMutex();base.OnExit(e);}
+    protected override void OnExit(ExitEventArgs e){_todoSync?.Dispose();_todoBackup?.Stop();try{if(_tray is not null)_tray.Visible=false;}catch{}try{_googleTranslation.Dispose();}catch{}DiagnosticLog.Write("app","exit","Gtools 已退出");ReleaseMutex();base.OnExit(e);}
 }

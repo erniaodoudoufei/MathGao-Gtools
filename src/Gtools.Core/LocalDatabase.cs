@@ -19,7 +19,7 @@ public sealed record TodoItem(long Id, string Text, bool IsDone, int SortOrder, 
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     bool IsDaily = false);
 
-public sealed class LocalDatabase
+public sealed partial class LocalDatabase
 {
     private readonly string _connectionString;
     private readonly string _file;
@@ -366,7 +366,13 @@ public sealed class LocalDatabase
 
     public IReadOnlyList<TodoItem> ListTodo()
     {
-        using var c = Open(); using var cmd = c.CreateCommand();
+        using var c = Open();
+        return ReadTodos(c, null);
+    }
+
+    private static List<TodoItem> ReadTodos(SqliteConnection c, SqliteTransaction? tx)
+    {
+        using var cmd = c.CreateCommand(); cmd.Transaction = tx;
         cmd.CommandText = "SELECT id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily FROM todo_items ORDER BY sort_order, id";
         using var r = cmd.ExecuteReader(); var list = new List<TodoItem>();
         while (r.Read())
@@ -485,11 +491,16 @@ public sealed class LocalDatabase
         transaction.Commit();
     }
 
-    private static void InsertRestoredTodo(SqliteConnection connection, SqliteTransaction transaction, TodoItem item)
+    private static void InsertRestoredTodo(SqliteConnection connection, SqliteTransaction transaction, TodoItem item, bool updateExisting = false)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "INSERT OR IGNORE INTO todo_items(id,text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily) VALUES($id,$t,$v,$o,$c,$d,$b,$i,$color,$daily)";
+        if (updateExisting)
+            command.CommandText = """
+                UPDATE todo_items SET text_value=$t, is_done=$v, sort_order=$o, completed_at=$d,
+                    is_bold=$b, is_italic=$i, text_color=$color, is_daily=$daily WHERE id=$id
+                """;
         command.Parameters.AddWithValue("$id", item.Id);
         command.Parameters.AddWithValue("$t", item.Text);
         command.Parameters.AddWithValue("$v", item.IsDone ? 1 : 0);
@@ -501,6 +512,7 @@ public sealed class LocalDatabase
         command.Parameters.AddWithValue("$color", (int)TodoBoardOrder.NormalizeStoredColor(item.TextColor));
         command.Parameters.AddWithValue("$daily", item.IsDaily ? 1 : 0);
         if (command.ExecuteNonQuery() > 0) return;
+        if (updateExisting) throw new InvalidDataException("同步目标待办不存在。");
         command.Parameters.RemoveAt("$id");
         command.CommandText = "INSERT INTO todo_items(text_value,is_done,sort_order,created_at,completed_at,is_bold,is_italic,text_color,is_daily) VALUES($t,$v,$o,$c,$d,$b,$i,$color,$daily)";
         command.ExecuteNonQuery();

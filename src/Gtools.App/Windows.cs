@@ -1391,6 +1391,8 @@ internal sealed partial class FloatingDockWindow : Window
         _todoCalendar.Visibility=_notice is null?Visibility.Visible:Visibility.Collapsed;
     }
 
+    internal bool EditingTodo => _todoEditingId != null || _todoDragging != null || _todoDragCandidate != null || _todoColorPopup.IsOpen;
+
     internal void PrepareTodoBackup()
     {
         if (SavePendingTodoEdit()) RefreshTodoKeepingScroll();
@@ -1888,7 +1890,7 @@ internal sealed class SettingsWindow : Window
     private readonly TextBox _todoRows=new();
     public event EventHandler? SettingsChanged;
     public SettingsWindow(GtoolsSettings settings,SettingsStore store,Func<CancellationToken,Task<GoogleChannelTestResult>> testGoogle,
-        Func<GtoolsSettings,CancellationToken,Task<string>>? testAi=null, Action<Window>? showTodoBackup=null)
+        Func<GtoolsSettings,CancellationToken,Task<string>>? testAi=null, Action<Window>? showTodoBackup=null, TodoSyncService? sync=null)
     {
         _s=settings;_store=store;_testGoogle=testGoogle;_testAi=testAi;Title="Gtools · 设置";Width=620;Height=680;WindowStartupLocation=WindowStartupLocation.CenterScreen;
         var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};var p=new StackPanel{Margin=new Thickness(16)};scroll.Content=p;
@@ -1929,6 +1931,12 @@ internal sealed class SettingsWindow : Window
             var backup=Ui.Button("待办备份…",(_,_)=>showTodoBackup(this));
             backup.HorizontalAlignment=HorizontalAlignment.Left;
             p.Children.Add(backup);
+        }
+        if (sync != null)
+        {
+            var connect = Ui.Button("课程表待办同步…", (_,_) => sync.Show(this));
+            connect.HorizontalAlignment = HorizontalAlignment.Left;
+            p.Children.Add(connect);
         }
         p.Children.Add(BuildVersionPanel());
         var save=Ui.Button("保存并应用",async(_,_)=>{Apply();await _store.SaveAsync();SettingsChanged?.Invoke(this,EventArgs.Empty);DialogResult=true;});p.Children.Add(save);Content=scroll;

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedFor": "MathGao-Gtools 1.1.29",
+  "generatedFor": "MathGao-Gtools 1.1.31",
   "components": [
     {
       "name": "PaddleOCRSharp managed wrapper",
